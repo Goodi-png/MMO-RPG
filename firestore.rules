@@ -1,0 +1,173 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidHeroClass(heroClass) {
+      return heroClass in ['warden', 'arcanist', 'ranger'];
+    }
+
+    function isValidPlayerProfile(data, playerId) {
+      return data.keys().hasAll([
+          'uid', 'heroName', 'heroClass', 'level', 'xp',
+          'shards', 'enemiesDefeated', 'bestScore', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'heroName', 'heroClass', 'level', 'xp',
+          'shards', 'enemiesDefeated', 'bestScore', 'telegramHandle',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == request.auth.uid && data.uid == playerId &&
+        data.heroName is string && data.heroName.size() >= 1 && data.heroName.size() <= 40 &&
+        data.heroClass is string && data.heroClass.size() <= 20 && isValidHeroClass(data.heroClass) &&
+        data.level is int && data.level >= 1 && data.level <= 999 &&
+        data.xp is int && data.xp >= 0 && data.xp <= 100000000 &&
+        data.shards is int && data.shards >= 0 && data.shards <= 100000000 &&
+        data.enemiesDefeated is int && data.enemiesDefeated >= 0 && data.enemiesDefeated <= 100000000 &&
+        data.bestScore is int && data.bestScore >= 0 && data.bestScore <= 100000000 &&
+        (!('telegramHandle' in data) || (data.telegramHandle is string && data.telegramHandle.size() <= 64)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPlayerPrivateInfo(data, playerId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'telegramId', 'createdAt', 'updatedAt']) &&
+        data.uid is string && data.uid == request.auth.uid && data.uid == playerId &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 256 &&
+        (!('telegramId' in data) || (data.telegramId is string && data.telegramId.size() <= 64)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidJournalEntry(data, playerId) {
+      return data.keys().hasAll(['ownerId', 'questId', 'title', 'biome', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'questId', 'title', 'biome', 'notes', 'status', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == playerId &&
+        isValidId(data.questId) && data.questId.size() <= 64 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+        data.biome is string && data.biome.size() >= 1 && data.biome.size() <= 60 &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+        data.status is string && data.status.size() <= 20 && data.status in ['active', 'completed'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /players/{playerId} {
+      allow get: if isValidId(playerId) && isOwner(playerId);
+      allow list: if isSignedIn() && existing().uid == request.auth.uid;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(playerId) &&
+        isOwner(playerId) &&
+        isValidPlayerProfile(incoming(), playerId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(playerId) &&
+        isOwner(playerId) &&
+        isValidPlayerProfile(incoming(), playerId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'heroName', 'heroClass', 'level', 'xp', 'shards',
+            'enemiesDefeated', 'bestScore', 'telegramHandle', 'updatedAt'
+          ]) ||
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'level', 'xp', 'shards', 'enemiesDefeated', 'bestScore', 'updatedAt'
+          ])
+        );
+
+      allow delete: if false;
+
+      match /private/{docId} {
+        allow get: if isValidId(playerId) && isValidId(docId) && isOwner(playerId);
+        allow list: if isSignedIn() && existing().uid == request.auth.uid;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(playerId) &&
+          isValidId(docId) &&
+          docId == 'info' &&
+          isOwner(playerId) &&
+          isValidPlayerPrivateInfo(incoming(), playerId) &&
+          exists(/databases/$(database)/documents/players/$(playerId)) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedUser() &&
+          isValidId(playerId) &&
+          isValidId(docId) &&
+          docId == 'info' &&
+          isOwner(playerId) &&
+          isValidPlayerPrivateInfo(incoming(), playerId) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'telegramId', 'updatedAt']);
+
+        allow delete: if false;
+      }
+
+      match /journal/{entryId} {
+        allow get: if isValidId(playerId) && isValidId(entryId) && isOwner(playerId);
+        allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(playerId) &&
+          isValidId(entryId) &&
+          isOwner(playerId) &&
+          isValidJournalEntry(incoming(), playerId) &&
+          exists(/databases/$(database)/documents/players/$(playerId)) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedUser() &&
+          isValidId(playerId) &&
+          isValidId(entryId) &&
+          isOwner(playerId) &&
+          existing().status != 'completed' &&
+          isValidJournalEntry(incoming(), playerId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().questId == existing().questId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt'])
+          );
+
+        allow delete: if isVerifiedUser() && isValidId(playerId) && isValidId(entryId) && isOwner(playerId);
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Etheria: Telegram & Browser 3D RPG",
+  "description": "3D fantasy action RPG world playable as a Telegram Bot Mini App and directly in any web browser, featuring real-time Genie 4 portals, semantic lore search, and persistent cloud saves.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

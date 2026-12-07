@@ -1,0 +1,142 @@
+{
+  "entities": {
+    "PlayerPublicProfile": {
+      "title": "PlayerPublicProfile",
+      "description": "Public RPG character profile stored per authenticated user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "heroName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "heroClass": {
+          "type": "string",
+          "enum": ["warden", "arcanist", "ranger"],
+          "maxLength": 20
+        },
+        "level": {
+          "type": "integer"
+        },
+        "xp": {
+          "type": "integer"
+        },
+        "shards": {
+          "type": "integer"
+        },
+        "enemiesDefeated": {
+          "type": "integer"
+        },
+        "bestScore": {
+          "type": "integer"
+        },
+        "telegramHandle": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "heroName", "heroClass", "level", "xp", "shards", "enemiesDefeated", "bestScore", "createdAt", "updatedAt"]
+    },
+    "PlayerPrivateInfo": {
+      "title": "PlayerPrivateInfo",
+      "description": "Isolated PII document storing user email and Telegram numeric ID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "telegramId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "JournalEntry": {
+      "title": "JournalEntry",
+      "description": "Player-owned RPG quest chronicle / discovered relic entry.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "questId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 64
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "biome": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "completed"],
+          "maxLength": 20
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "questId", "title", "biome", "status", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/players/{playerId}": {
+      "schema": { "$ref": "#/entities/PlayerPublicProfile" },
+      "description": "Owner-scoped RPG hero profile and progress stats."
+    },
+    "/players/{playerId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/PlayerPrivateInfo" },
+      "description": "Strictly isolated PII document for the player's email and Telegram ID."
+    },
+    "/players/{playerId}/journal/{entryId}": {
+      "schema": { "$ref": "#/entities/JournalEntry" },
+      "description": "Player's quest journal and discovered lore relics."
+    }
+  }
+}
