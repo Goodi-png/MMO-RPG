@@ -1,5 +1,12 @@
 import * as THREE from 'three';
 
+function hash2d(seed: number): number {
+  let x = (seed ^ 0x9e3779b9) >>> 0;
+  x = Math.imul(x ^ (x >>> 16), 0x85ebca6b) >>> 0;
+  x = Math.imul(x ^ (x >>> 13), 0xc2b2ae35) >>> 0;
+  return (x ^ (x >>> 16)) >>> 0;
+}
+
 export function createStoneFlagstoneTextures(maxAnisotropy: number) {
   const size = 256;
   const colorCanvas = document.createElement('canvas');
@@ -47,12 +54,12 @@ export function createStoneFlagstoneTextures(maxAnisotropy: number) {
     }
   }
 
-  // Subtle mineral speckles
-  for (let i = 0; i < 650; i++) {
-    const px = (i * 73) % size;
-    const py = (i * 137) % size;
-    const alpha = (i % 5) * 0.03 + 0.04;
-    ctx.fillStyle = i % 2 === 0 ? `rgba(255,255,255,${alpha})` : `rgba(10,14,20,${alpha})`;
+  // Natural organic mineral speckles (hash-distributed, no diagonal lattice lines)
+  for (let i = 0; i < 900; i++) {
+    const px = hash2d(i * 2 + 1) % size;
+    const py = hash2d(i * 2 + 2) % size;
+    const alpha = (i % 4) * 0.025 + 0.035;
+    ctx.fillStyle = i % 2 === 0 ? `rgba(255,255,255,${alpha})` : `rgba(8,12,18,${alpha})`;
     ctx.fillRect(px, py, 2, 2);
   }
 
@@ -82,9 +89,9 @@ export function createGrassTerrainTexture(maxAnisotropy: number) {
   ctx.fillStyle = '#22332a';
   ctx.fillRect(0, 0, size, size);
 
-  for (let i = 0; i < 1400; i++) {
-    const x = (i * 53) % size;
-    const y = (i * 97) % size;
+  for (let i = 0; i < 1600; i++) {
+    const x = hash2d(i * 3 + 7) % size;
+    const y = hash2d(i * 3 + 11) % size;
     const g = 46 + (i % 24);
     ctx.fillStyle = i % 3 === 0 ? `rgb(30, ${g}, 42)` : `rgb(40, ${g + 8}, 38)`;
     ctx.fillRect(x, y, 3, 2);

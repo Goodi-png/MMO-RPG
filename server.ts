@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
@@ -21,11 +22,12 @@ import {
   sanitizeTelegramBotUsername,
   searchLoreCatalogFallback,
   spawnBotEnemy,
-  verifyTelegramInitData,
   type BotCharacterStats,
   type BotCombatState,
 } from './src/game/rules.ts';
+import { verifyTelegramInitData } from './src/server/telegramCrypto.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import { attachMmoWebSocketServer } from './src/server/mmoHub.ts';
 import {
   createGenieSession,
   formatGeminiApiError,
@@ -146,6 +148,8 @@ function formatBotCombatText(state: BotCombatState): string {
 }
 
 function buildCombatReplyMarkup(appUrl: string, ongoing: boolean) {
+  const isHttps = appUrl.startsWith('https://');
+  const openWorldRow = isHttps ? [{ text: '🌍 Відкрити 3D Світ', web_app: { url: appUrl } }] : [];
   if (ongoing) {
     return {
       inline_keyboard: [
@@ -153,9 +157,7 @@ function buildCombatReplyMarkup(appUrl: string, ongoing: boolean) {
           { text: '⚔️ Атака', callback_data: 'rpg:atk' },
           { text: '🛡️ Захист', callback_data: 'rpg:grd' },
         ],
-        [
-          { text: '🌍 Відкрити 3D Світ', web_app: { url: appUrl } },
-        ],
+        ...(openWorldRow.length > 0 ? [openWorldRow] : []),
       ],
     };
   }
@@ -163,10 +165,183 @@ function buildCombatReplyMarkup(appUrl: string, ongoing: boolean) {
     inline_keyboard: [
       [
         { text: '⚔️ Новий бій', callback_data: 'rpg:new' },
-        { text: '🌍 Відкрити 3D Світ', web_app: { url: appUrl } },
+        ...openWorldRow,
       ],
     ],
   };
+}
+
+interface TelegramUpdatePayload {
+  update_id?: number;
+  callback_query?: {
+    id: string;
+    data?: string;
+    from?: { first_name?: string };
+    message?: { chat?: { id?: number }; message_id?: number };
+  };
+  message?: {
+    chat?: { id?: number };
+    text?: string;
+    from?: { first_name?: string };
+  };
+}
+
+async function handleTelegramUpdate(update: TelegramUpdatePayload, appUrl: string) {
+  const cb = update?.callback_query;
+  if (cb?.message?.chat?.id && typeof cb.data === 'string') {
+    const chatId = Number(cb.message.chat.id);
+    const messageId = Number(cb.message.message_id);
+    const firstName = String(cb.from?.first_name || 'Мандрівник').slice(0, 32);
+
+    if (cb.data === 'rpg:new') {
+      const hero = botCharacters.get(chatId) || createInitialBotCharacter(firstName);
+      botCharacters.set(chatId, hero);
+      const combat: BotCombatState = {
+        player: hero,
+        enemy: spawnBotEnemy(hero.level),
+        turn: 1,
+        status: 'ongoing',
+        log: ['⚔️ Новий супротивник перекрив шлях до Порталу!'],
+      };
+      botCombats.set(chatId, combat);
+      await callTelegramBotApi('editMessageText', {
+        chat_id: chatId,
+        message_id: messageId,
+        parse_mode: 'HTML',
+        text: formatBotCombatText(combat),
+        reply_markup: buildCombatReplyMarkup(appUrl, true),
+      });
+    } else if (cb.data === 'rpg:atk' || cb.data === 'rpg:grd') {
+      const existing = botCombats.get(chatId);
+      if (existing && existing.status === 'ongoing') {
+        const next = resolveBotCombatTurn(
+          existing,
+          cb.data === 'rpg:grd' ? 'guard' : 'attack',
+        );
+        botCombats.set(chatId, next);
+        botCharacters.set(chatId, next.player);
+        await callTelegramBotApi('editMessageText', {
+          chat_id: chatId,
+          message_id: messageId,
+          parse_mode: 'HTML',
+          text: formatBotCombatText(next),
+          reply_markup: buildCombatReplyMarkup(appUrl, next.status === 'ongoing'),
+        });
+      }
+    }
+    await callTelegramBotApi('answerCallbackQuery', { callback_query_id: cb.id });
+    return;
+  }
+
+  const message = update?.message;
+  const chatId = Number(message?.chat?.id);
+  const text = typeof message?.text === 'string' ? message.text.trim() : '';
+  const firstName = String(message?.from?.first_name || 'Мандрівник').slice(0, 32);
+  if (!chatId) return;
+
+  const isHttps = appUrl.startsWith('https://');
+  if (text.startsWith('/start') || text.startsWith('/play') || text.startsWith('/world')) {
+    const keyboard: Array<Array<Record<string, unknown>>> = [];
+    if (isHttps) {
+      keyboard.push([{ text: '🌍 Відкрити 3D Світ Етерії', web_app: { url: appUrl } }]);
+      keyboard.push([
+        { text: '🌐 Грати в браузері', url: appUrl },
+        { text: '⚔️ Бій у чаті', callback_data: 'rpg:new' },
+      ]);
+    } else {
+      keyboard.push([{ text: '⚔️ Бій у чаті', callback_data: 'rpg:new' }]);
+    }
+
+    await callTelegramBotApi('sendMessage', {
+      chat_id: chatId,
+      text: isHttps
+        ? '⚔️ Ласкаво просимо до 3D RPG світу «Етерія»!\nВідкрийте повний 3D-світ прямо у Telegram, запустіть у браузері або спробуйте швидкий покроковий бій у чаті.'
+        : `⚔️ Ласкаво просимо до 3D RPG світу «Етерія»!\nБот працює в локальному режимі.\n\n• 3D-гра в браузері: ${appUrl}\n• Або натисніть кнопку нижче для швидкого бою прямо в чаті (команди: /battle, /stats, /help).`,
+      reply_markup: { inline_keyboard: keyboard },
+    });
+  } else if (text.startsWith('/battle')) {
+    const hero = botCharacters.get(chatId) || createInitialBotCharacter(firstName);
+    botCharacters.set(chatId, hero);
+    const combat: BotCombatState = {
+      player: hero,
+      enemy: spawnBotEnemy(hero.level),
+      turn: 1,
+      status: 'ongoing',
+      log: ['⚔️ Бій розпочато! Оберіть дію:'],
+    };
+    botCombats.set(chatId, combat);
+    await callTelegramBotApi('sendMessage', {
+      chat_id: chatId,
+      parse_mode: 'HTML',
+      text: formatBotCombatText(combat),
+      reply_markup: buildCombatReplyMarkup(appUrl, true),
+    });
+  } else if (text.startsWith('/stats')) {
+    const hero = botCharacters.get(chatId) || createInitialBotCharacter(firstName);
+    botCharacters.set(chatId, hero);
+    const needed = calculateXpForLevel(hero.level);
+    await callTelegramBotApi('sendMessage', {
+      chat_id: chatId,
+      parse_mode: 'HTML',
+      text: [
+        `🛡 <b>Герой: ${hero.name}</b>`,
+        `⭐ Рівень: ${hero.level} (${hero.xp}/${needed} XP)`,
+        `❤️ Здоровʼя: ${hero.hp}/${hero.maxHp}`,
+        `💪 Сила: ${hero.strength}`,
+        `🏆 Перемог у чаті: ${hero.victories}`,
+      ].join('\n'),
+    });
+  } else if (text.startsWith('/help')) {
+    await callTelegramBotApi('sendMessage', {
+      chat_id: chatId,
+      text: 'Команди бота:\n/start — Відкрити 3D RPG Mini App\n/battle — Швидкий покроковий бій у чаті\n/stats — Характеристики та рівень героя\n/play — Швидкий запуск у Цитаделі',
+    });
+  }
+}
+
+async function startLocalTelegramPolling(appUrl: string) {
+  const token = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!token) return;
+
+  try {
+    await callTelegramBotApi('deleteWebhook', { drop_pending_updates: false });
+    await callTelegramBotApi('setMyCommands', {
+      commands: [
+        { command: 'start', description: 'Відкрити 3D RPG Світ Етерії' },
+        { command: 'battle', description: 'Швидкий покроковий бій у чаті' },
+        { command: 'stats', description: 'Характеристики героя та рівень' },
+        { command: 'help', description: 'Список команд бота' },
+      ],
+    });
+    const botUsername = await resolveBotUsername();
+    console.log(
+      `Telegram bot local polling active${botUsername ? ` (@${botUsername})` : ''} (no HTTPS webhook required)`,
+    );
+
+    let offset = 0;
+    while (true) {
+      try {
+        const updates = (await callTelegramBotApi('getUpdates', {
+          offset,
+          timeout: 25,
+          allowed_updates: ['message', 'callback_query'],
+        })) as TelegramUpdatePayload[];
+        if (Array.isArray(updates)) {
+          for (const upd of updates) {
+            if (typeof upd.update_id === 'number') {
+              offset = Math.max(offset, upd.update_id + 1);
+            }
+            await handleTelegramUpdate(upd, appUrl);
+          }
+        }
+      } catch (err) {
+        console.warn('Telegram polling error:', err instanceof Error ? err.message : 'unknown error');
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    }
+  } catch (err) {
+    console.warn('Telegram local polling skipped:', err instanceof Error ? err.message : 'unknown error');
+  }
 }
 
 async function startServer() {
@@ -174,8 +349,11 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '6mb' }));
 
+  const httpServer = http.createServer(app);
+  const mmoHub = attachMmoWebSocketServer(httpServer);
+
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'etheria-rpg' });
+    res.json({ ok: true, service: 'etheria-rpg', onlinePlayers: mmoHub.getOnlineCount() });
   });
 
   app.get('/api/config/public', async (req, res) => {
@@ -224,12 +402,19 @@ async function startServer() {
         res.json({ results });
       } catch (error) {
         const formatted = formatGeminiApiError(error);
-        if ((formatted.status === 402 || formatted.status === 429) && cleanQuery?.trim() && !imageBase64) {
+        if (
+          (formatted.status === 402 || formatted.status === 403 || formatted.status === 429) &&
+          cleanQuery?.trim() &&
+          !imageBase64
+        ) {
           const fallbackResults = searchLoreCatalogFallback(cleanQuery, LORE_CATALOG, 6);
           res.json({
             results: fallbackResults,
             fallback: true,
-            notice: 'Пошук виконано за локальним кодексом (кредити Gemini API тимчасово вичерпано).',
+            notice:
+              formatted.status === 403
+                ? 'Пошук виконано за локальним кодексом (безкоштовний офлайн-режим без Gemini API).'
+                : 'Пошук виконано за локальним кодексом (кредити Gemini API тимчасово вичерпано).',
           });
           return;
         }
@@ -317,126 +502,7 @@ async function startServer() {
       }
 
       const appUrl = resolvePublicAppUrl(req);
-      const update = req.body;
-
-      // Handle turn-based inline combat buttons
-      const cb = update?.callback_query;
-      if (cb?.message?.chat?.id && typeof cb.data === 'string') {
-        const chatId = Number(cb.message.chat.id);
-        const messageId = Number(cb.message.message_id);
-        const firstName = String(cb.from?.first_name || 'Мандрівник').slice(0, 32);
-
-        if (cb.data === 'rpg:new') {
-          const hero = botCharacters.get(chatId) || createInitialBotCharacter(firstName);
-          botCharacters.set(chatId, hero);
-          const combat: BotCombatState = {
-            player: hero,
-            enemy: spawnBotEnemy(hero.level),
-            turn: 1,
-            status: 'ongoing',
-            log: ['⚔️ Новий супротивник перекрив шлях до Порталу!'],
-          };
-          botCombats.set(chatId, combat);
-          await callTelegramBotApi('editMessageText', {
-            chat_id: chatId,
-            message_id: messageId,
-            parse_mode: 'HTML',
-            text: formatBotCombatText(combat),
-            reply_markup: buildCombatReplyMarkup(appUrl, true),
-          });
-        } else if (cb.data === 'rpg:atk' || cb.data === 'rpg:grd') {
-          const existing = botCombats.get(chatId);
-          if (existing && existing.status === 'ongoing') {
-            const next = resolveBotCombatTurn(
-              existing,
-              cb.data === 'rpg:grd' ? 'guard' : 'attack',
-            );
-            botCombats.set(chatId, next);
-            botCharacters.set(chatId, next.player);
-            await callTelegramBotApi('editMessageText', {
-              chat_id: chatId,
-              message_id: messageId,
-              parse_mode: 'HTML',
-              text: formatBotCombatText(next),
-              reply_markup: buildCombatReplyMarkup(appUrl, next.status === 'ongoing'),
-            });
-          }
-        }
-        await callTelegramBotApi('answerCallbackQuery', { callback_query_id: cb.id });
-        res.json({ ok: true });
-        return;
-      }
-
-      const message = update?.message;
-      const chatId = Number(message?.chat?.id);
-      const text = typeof message?.text === 'string' ? message.text.trim() : '';
-      const firstName = String(message?.from?.first_name || 'Мандрівник').slice(0, 32);
-
-      if (chatId) {
-        if (text.startsWith('/start') || text.startsWith('/play') || text.startsWith('/world')) {
-          await callTelegramBotApi('sendMessage', {
-            chat_id: chatId,
-            text: '⚔️ Ласкаво просимо до 3D RPG світу «Етерія»!\nВідкрийте повний 3D-світ прямо у Telegram, запустіть у браузері або спробуйте швидкий покроковий бій у чаті.',
-            reply_markup: {
-              inline_keyboard: [
-                [
-                  {
-                    text: '🌍 Відкрити 3D Світ Етерії',
-                    web_app: { url: appUrl },
-                  },
-                ],
-                [
-                  {
-                    text: '🌐 Грати в браузері',
-                    url: appUrl,
-                  },
-                  {
-                    text: '⚔️ Бій у чаті',
-                    callback_data: 'rpg:new',
-                  },
-                ],
-              ],
-            },
-          });
-        } else if (text.startsWith('/battle')) {
-          const hero = botCharacters.get(chatId) || createInitialBotCharacter(firstName);
-          botCharacters.set(chatId, hero);
-          const combat: BotCombatState = {
-            player: hero,
-            enemy: spawnBotEnemy(hero.level),
-            turn: 1,
-            status: 'ongoing',
-            log: ['⚔️ Бій розпочато! Оберіть дію:'],
-          };
-          botCombats.set(chatId, combat);
-          await callTelegramBotApi('sendMessage', {
-            chat_id: chatId,
-            parse_mode: 'HTML',
-            text: formatBotCombatText(combat),
-            reply_markup: buildCombatReplyMarkup(appUrl, true),
-          });
-        } else if (text.startsWith('/stats')) {
-          const hero = botCharacters.get(chatId) || createInitialBotCharacter(firstName);
-          botCharacters.set(chatId, hero);
-          const needed = calculateXpForLevel(hero.level);
-          await callTelegramBotApi('sendMessage', {
-            chat_id: chatId,
-            parse_mode: 'HTML',
-            text: [
-              `🛡 <b>Герой: ${hero.name}</b>`,
-              `⭐ Рівень: ${hero.level} (${hero.xp}/${needed} XP)`,
-              `❤️ Здоровʼя: ${hero.hp}/${hero.maxHp}`,
-              `💪 Сила: ${hero.strength}`,
-              `🏆 Перемог у чаті: ${hero.victories}`,
-            ].join('\n'),
-          });
-        } else if (text.startsWith('/help')) {
-          await callTelegramBotApi('sendMessage', {
-            chat_id: chatId,
-            text: 'Команди бота:\n/start — Відкрити 3D RPG Mini App\n/battle — Швидкий покроковий бій у чаті\n/stats — Характеристики та рівень героя\n/play — Швидкий запуск у Цитаделі',
-          });
-        }
-      }
+      await handleTelegramUpdate(req.body as TelegramUpdatePayload, appUrl);
       res.json({ ok: true });
     } catch (error) {
       console.error('Telegram webhook error:', error);
@@ -456,6 +522,10 @@ async function startServer() {
   });
 
   app.get('/api/rpg/leaderboard', async (_req, res) => {
+    if (!process.env.SQL_HOST?.trim()) {
+      res.json({ leaders: [], localMode: true });
+      return;
+    }
     try {
       const leaders = await getTopLeaderboard(10);
       res.json({ leaders });
@@ -565,22 +635,26 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Etheria RPG server running on http://0.0.0.0:${PORT}`);
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`Etheria RPG server running on http://0.0.0.0:${PORT} (WebSocket MMO ready at /ws/mmo)`);
     const bootUrl = resolvePublicAppUrl();
-    if (process.env.TELEGRAM_BOT_TOKEN?.trim() && bootUrl.startsWith('https://')) {
-      syncTelegramBotConfiguration(bootUrl)
-        .then(({ botUsername }) => {
-          console.log(
-            `Telegram bot synced${botUsername ? ` (@${botUsername})` : ''} for ${bootUrl}`,
-          );
-        })
-        .catch((err) => {
-          console.warn(
-            'Telegram boot sync skipped:',
-            err instanceof Error ? err.message : 'unknown error',
-          );
-        });
+    if (process.env.TELEGRAM_BOT_TOKEN?.trim()) {
+      if (bootUrl.startsWith('https://')) {
+        syncTelegramBotConfiguration(bootUrl)
+          .then(({ botUsername }) => {
+            console.log(
+              `Telegram bot synced${botUsername ? ` (@${botUsername})` : ''} for ${bootUrl}`,
+            );
+          })
+          .catch((err) => {
+            console.warn(
+              'Telegram boot sync skipped:',
+              err instanceof Error ? err.message : 'unknown error',
+            );
+          });
+      } else {
+        void startLocalTelegramPolling(bootUrl);
+      }
     }
   });
 }

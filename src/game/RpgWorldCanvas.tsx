@@ -1,19 +1,25 @@
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js';
+import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { rpgAudio } from './audio';
 import {
   buildEnemyModel,
   buildHeroModel,
   buildPortalObelisk,
   type EnemyArchetype,
+  type EnemyModelRig,
+  type HeroModelRig,
 } from './models';
 import {
   clampDt,
   computeComboDamage,
   evaluateIncomingHit,
+  getBiomeConfig,
+  getHeroClassConfig,
   pickAnimationClipName,
+  type BiomeId,
   type HeroAnimState,
   type HeroClass,
 } from './rules';
@@ -22,12 +28,51 @@ import {
   createRadialShadowTexture,
   createStoneFlagstoneTextures,
 } from './textures';
+import type { MmoWebSocketClient } from '../lib/mmoClient';
 import { loadCustomGlb } from '../lib/modelStorage';
 import { triggerTelegramHaptic, triggerTelegramNotification } from '../lib/telegram';
 
 export type GamePhase = 'title' | 'playing' | 'paused' | 'gameover';
 
+export interface EnemyHudBar {
+  id: number;
+  label: string;
+  hp: number;
+  maxHp: number;
+  xPct: number;
+  yPct: number;
+}
+
+export interface FloatingCombatText {
+  id: number;
+  text: string;
+  kind: 'damage' | 'crit' | 'parry' | 'heal' | 'shard';
+  xPct: number;
+  yPct: number;
+  alpha: number;
+}
+
+export interface RemotePlayerHudLabel {
+  id: string;
+  name: string;
+  level: number;
+  heroClass: HeroClass;
+  xPct: number;
+  yPct: number;
+}
+
+export interface RadarSnapshot {
+  px: number;
+  pz: number;
+  facing: number;
+  enemies: Array<{ x: number; z: number; archetype: EnemyArchetype }>;
+  shards: Array<{ x: number; z: number }>;
+  peers: Array<{ x: number; z: number }>;
+}
+
 export interface HudSnapshot {
+  heroClass: HeroClass;
+  biome: BiomeId;
   hp: number;
   maxHp: number;
   stamina: number;
@@ -38,10 +83,17 @@ export interface HudSnapshot {
   elapsedSec: number;
   nearPortal: boolean;
   dashReady: boolean;
+  attackCdRatio: number;
+  dashCdRatio: number;
+  skillCdRatio: number;
   isBlocking: boolean;
   combo: number;
   actionBadge: 'none' | 'parry' | 'block' | 'nova' | 'heal';
   outcome: 'none' | 'victory' | 'defeat';
+  enemyBars: EnemyHudBar[];
+  floatingTexts: FloatingCombatText[];
+  remoteLabels: RemotePlayerHudLabel[];
+  radar: RadarSnapshot;
 }
 
 export interface InputBridge {
@@ -59,9 +111,13 @@ export interface InputBridge {
 interface RpgWorldCanvasProps {
   phase: GamePhase;
   heroClass: HeroClass;
+  heroName: string;
+  heroLevel: number;
+  biome: BiomeId;
   runNonce: number;
   customModelsVersion?: number;
   inputBridgeRef: React.MutableRefObject<InputBridge>;
+  mmoClientRef?: React.MutableRefObject<MmoWebSocketClient | null>;
   onHudSync: (snapshot: HudSnapshot) => void;
   onRunEnd: (result: {
     outcome: 'victory' | 'defeat';
@@ -96,6 +152,7 @@ interface EnemyEntity {
   id: number;
   archetype: EnemyArchetype;
   group: THREE.Group;
+  rig: EnemyModelRig;
   bodyMat: THREE.MeshStandardMaterial;
   coreMat: THREE.MeshStandardMaterial;
   telegraphRing: THREE.Mesh;
@@ -106,6 +163,7 @@ interface EnemyEntity {
   vx: number;
   vz: number;
   facing: number;
+  gaitPhase: number;
   state: 'patrol' | 'chase' | 'windup' | 'attack' | 'recover' | 'stunned' | 'ko';
   stateTimer: number;
   flashTimer: number;
@@ -115,6 +173,51 @@ interface EnemyEntity {
   homeZ: number;
   chargeDirX: number;
   chargeDirZ: number;
+  isBoss?: boolean;
+  customLabel?: string;
+  mixer?: THREE.AnimationMixer;
+  actions?: Partial<Record<HeroAnimState, THREE.AnimationAction>>;
+  activeAnim?: HeroAnimState | null;
+  glbMaterials?: THREE.MeshStandardMaterial[];
+}
+
+interface RemoteHeroEntity {
+  id: string;
+  heroClass: HeroClass;
+  rig: HeroModelRig;
+  x: number;
+  z: number;
+  facing: number;
+  gaitPhase: number;
+  mixer?: THREE.AnimationMixer;
+  actions?: Partial<Record<HeroAnimState, THREE.AnimationAction>>;
+  activeAnim?: HeroAnimState | null;
+  glbLoading?: boolean;
+}
+
+interface HeroProjectile {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshStandardMaterial;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vz: number;
+  life: number;
+  damage: number;
+  colorHex: number;
+  active: boolean;
+}
+
+interface WorldFloatingText {
+  id: number;
+  text: string;
+  kind: FloatingCombatText['kind'];
+  wx: number;
+  wy: number;
+  wz: number;
+  life: number;
+  maxLife: number;
 }
 
 interface ShardPickup {
@@ -161,9 +264,13 @@ interface Particle {
 export function RpgWorldCanvas({
   phase,
   heroClass,
+  heroName,
+  heroLevel,
+  biome,
   runNonce,
   customModelsVersion = 0,
   inputBridgeRef,
+  mmoClientRef,
   onHudSync,
   onRunEnd,
   onOpenPortal,
@@ -172,6 +279,9 @@ export function RpgWorldCanvas({
   const mountRef = useRef<HTMLDivElement | null>(null);
   const phaseRef = useRef<GamePhase>(phase);
   const heroClassRef = useRef<HeroClass>(heroClass);
+  const heroNameRef = useRef<string>(heroName);
+  const heroLevelRef = useRef<number>(heroLevel);
+  const biomeRef = useRef<BiomeId>(biome);
   const onHudSyncRef = useRef(onHudSync);
   const onRunEndRef = useRef(onRunEnd);
   const onOpenPortalRef = useRef(onOpenPortal);
@@ -179,13 +289,23 @@ export function RpgWorldCanvas({
   const resetSignalRef = useRef(runNonce);
   const rebuildHeroRef = useRef<((cls: HeroClass) => void) | null>(null);
   const reloadCustomModelsRef = useRef<(() => void) | null>(null);
+  const applyBiomeRef = useRef<((nextBiome: BiomeId) => void) | null>(null);
 
   phaseRef.current = phase;
   heroClassRef.current = heroClass;
+  heroNameRef.current = heroName;
+  heroLevelRef.current = heroLevel;
+  biomeRef.current = biome;
   onHudSyncRef.current = onHudSync;
   onRunEndRef.current = onRunEnd;
   onOpenPortalRef.current = onOpenPortal;
   onTogglePauseRef.current = onTogglePause;
+
+  useEffect(() => {
+    if (applyBiomeRef.current) {
+      applyBiomeRef.current(biome);
+    }
+  }, [biome]);
 
   useEffect(() => {
     if (rebuildHeroRef.current) {
@@ -269,8 +389,8 @@ export function RpgWorldCanvas({
     keyLight.shadow.camera.right = 34;
     keyLight.shadow.camera.top = 34;
     keyLight.shadow.camera.bottom = -34;
-    keyLight.shadow.bias = -0.0005;
-    keyLight.shadow.normalBias = 0.02;
+    keyLight.shadow.bias = -0.0015;
+    keyLight.shadow.normalBias = 0.04;
     scene.add(keyLight);
 
     const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.85);
@@ -530,7 +650,8 @@ export function RpgWorldCanvas({
     ) => {
       _color.setHex(colorHex);
       for (let i = 0; i < count; i++) {
-        const p = particles[particleCursor];
+        const idx = particleCursor;
+        const p = particles[idx];
         particleCursor = (particleCursor + 1) % PARTICLE_CAP;
         const a = Math.random() * Math.PI * 2;
         const sp = speed * (0.45 + Math.random() * 0.8);
@@ -543,7 +664,7 @@ export function RpgWorldCanvas({
         p.maxLife = 0.35 + Math.random() * 0.35;
         p.life = p.maxLife;
         p.size = size;
-        particleInst.setColorAt(particleCursor, _color);
+        particleInst.setColorAt(idx, _color);
       }
       if (particleInst.instanceColor) particleInst.instanceColor.needsUpdate = true;
     };
@@ -555,6 +676,76 @@ export function RpgWorldCanvas({
     scene.add(heroModel.group);
 
     const gltfLoader = new GLTFLoader();
+    const glbAssetCache = new Map<string, Promise<GLTF | null>>();
+    const loadBuiltInGlb = (url: string): Promise<GLTF | null> => {
+      const existing = glbAssetCache.get(url);
+      if (existing) return existing;
+      const pending = gltfLoader.loadAsync(url).catch(() => null);
+      glbAssetCache.set(url, pending);
+      return pending;
+    };
+
+    const KAYKIT_HIDDEN_MESHES: Partial<Record<HeroClass, Set<string>>> = {
+      warden: new Set([
+        '2H_Sword',
+        '1H_Sword_Offhand',
+        'Rectangle_Shield',
+        'Round_Shield',
+        'Spike_Shield',
+      ]),
+      arcanist: new Set(['1H_Wand', 'Spellbook', 'Spellbook_open']),
+      ranger: new Set(['Knife_Offhand', '1H_Crossbow', 'Knife', 'Throwable']),
+    };
+
+    const prepareGlbInstance = (
+      root: THREE.Object3D,
+      targetHeight: number,
+      heroKind?: HeroClass,
+    ) => {
+      const hiddenSet = heroKind ? KAYKIT_HIDDEN_MESHES[heroKind] : undefined;
+      root.traverse((obj) => {
+        if (hiddenSet && hiddenSet.has(obj.name)) {
+          obj.visible = false;
+        }
+        if ((obj as THREE.Mesh).isMesh) {
+          obj.castShadow = true;
+          obj.receiveShadow = true;
+        }
+      });
+      const box = new THREE.Box3().setFromObject(root);
+      const size = box.getSize(new THREE.Vector3());
+      const height = Math.max(0.01, size.y);
+      const scale = targetHeight / height;
+      root.scale.setScalar(scale);
+      const scaledBox = new THREE.Box3().setFromObject(root);
+      const center = scaledBox.getCenter(new THREE.Vector3());
+      root.position.set(-center.x, -scaledBox.min.y, -center.z);
+      root.rotation.y = Math.PI;
+    };
+
+    const buildGlbActions = (
+      root: THREE.Object3D,
+      animations: THREE.AnimationClip[],
+      combatMode?: 'melee' | 'magic' | 'bow',
+    ) => {
+      const mixer = new THREE.AnimationMixer(root);
+      const clipNames = animations.map((c) => c.name);
+      const actions: Partial<Record<HeroAnimState, THREE.AnimationAction>> = {};
+      (['idle', 'run', 'attack', 'block'] as HeroAnimState[]).forEach((st) => {
+        const matchName = pickAnimationClipName(clipNames, st, combatMode);
+        const clip = matchName ? animations.find((c) => c.name === matchName) : undefined;
+        if (clip) {
+          const action = mixer.clipAction(clip);
+          if (st === 'attack') {
+            action.setLoop(THREE.LoopOnce, 1);
+            action.clampWhenFinished = true;
+          }
+          actions[st] = action;
+        }
+      });
+      return { mixer, actions };
+    };
+
     let heroMixer: THREE.AnimationMixer | null = null;
     let heroActions: Partial<Record<HeroAnimState, THREE.AnimationAction>> = {};
     let activeHeroAnim: HeroAnimState | null = null;
@@ -567,16 +758,38 @@ export function RpgWorldCanvas({
       }
     };
 
-    const switchHeroAnim = (next: HeroAnimState) => {
-      if (!heroMixer || activeHeroAnim === next) return;
+    const switchHeroAnim = (next: HeroAnimState, forceRestart = false) => {
+      if (!heroMixer) return;
+      if (!forceRestart && activeHeroAnim === next) return;
       const nextAction = heroActions[next] ?? heroActions.idle;
       if (!nextAction) return;
       const prevAction = activeHeroAnim ? (heroActions[activeHeroAnim] ?? heroActions.idle) : null;
       if (prevAction && prevAction !== nextAction) {
         prevAction.fadeOut(0.14);
       }
-      nextAction.reset().fadeIn(0.14).play();
+      nextAction.reset().fadeIn(0.12).play();
       activeHeroAnim = next;
+    };
+
+    const mountHeroGlb = (
+      root: THREE.Object3D,
+      animations: THREE.AnimationClip[],
+      heroKind?: HeroClass,
+    ) => {
+      prepareGlbInstance(root, 1.95, heroKind);
+      clearGroupChildren(heroModel.customBodySlot);
+      heroModel.customBodySlot.add(root);
+      heroModel.proceduralBody.visible = false;
+      heroModel.defaultWeaponGroup.visible = false;
+
+      if (animations && animations.length > 0) {
+        const combatMode = getHeroClassConfig(heroClassRef.current).combatMode;
+        const built = buildGlbActions(root, animations, combatMode);
+        heroMixer = built.mixer;
+        heroActions = built.actions;
+        activeHeroAnim = null;
+        switchHeroAnim('idle');
+      }
     };
 
     const applyCustomModels = () => {
@@ -592,58 +805,28 @@ export function RpgWorldCanvas({
       heroModel.defaultWeaponGroup.visible = true;
 
       void loadCustomGlb('hero').then((rec) => {
-        if (disposed || seq !== modelLoadSeq || !rec) return;
-        gltfLoader.parse(
-          rec.buffer.slice(0),
-          '',
-          (gltf) => {
-            if (disposed || seq !== modelLoadSeq) return;
-            const root = gltf.scene;
-            const box = new THREE.Box3().setFromObject(root);
-            const size = box.getSize(new THREE.Vector3());
-            const height = Math.max(0.01, size.y);
-            const scale = 1.95 / height;
-            root.scale.setScalar(scale);
-            const scaledBox = new THREE.Box3().setFromObject(root);
-            const center = scaledBox.getCenter(new THREE.Vector3());
-            root.position.set(-center.x, -scaledBox.min.y, -center.z);
-            root.rotation.y = Math.PI;
-            root.traverse((obj) => {
-              if ((obj as THREE.Mesh).isMesh) {
-                obj.castShadow = true;
-                obj.receiveShadow = true;
-              }
-            });
-            clearGroupChildren(heroModel.customBodySlot);
-            heroModel.customBodySlot.add(root);
-            heroModel.proceduralBody.visible = false;
+        if (disposed || seq !== modelLoadSeq) return;
+        if (rec) {
+          gltfLoader.parse(
+            rec.buffer.slice(0),
+            '',
+            (gltf) => {
+              if (disposed || seq !== modelLoadSeq) return;
+              mountHeroGlb(gltf.scene, gltf.animations || []);
+            },
+            () => {
+              // Fall back to built-in CC0 GLB if custom GLB fails
+            },
+          );
+          return;
+        }
 
-            if (gltf.animations && gltf.animations.length > 0) {
-              const mixer = new THREE.AnimationMixer(root);
-              const clipNames = gltf.animations.map((c) => c.name);
-              const actions: Partial<Record<HeroAnimState, THREE.AnimationAction>> = {};
-              (['idle', 'run', 'attack', 'block'] as HeroAnimState[]).forEach((st) => {
-                const matchName = pickAnimationClipName(clipNames, st);
-                const clip = matchName ? gltf.animations.find((c) => c.name === matchName) : undefined;
-                if (clip) {
-                  const action = mixer.clipAction(clip);
-                  if (st === 'attack') {
-                    action.setLoop(THREE.LoopOnce, 1);
-                    action.clampWhenFinished = true;
-                  }
-                  actions[st] = action;
-                }
-              });
-              heroMixer = mixer;
-              heroActions = actions;
-              activeHeroAnim = null;
-              switchHeroAnim('idle');
-            }
-          },
-          () => {
-            // Keep procedural fallback if custom GLB fails to parse
-          },
-        );
+        const cls = heroClassRef.current;
+        void loadBuiltInGlb(`/models/${cls}.glb`).then((gltf) => {
+          if (disposed || seq !== modelLoadSeq || !gltf) return;
+          const clone = SkeletonUtils.clone(gltf.scene);
+          mountHeroGlb(clone, gltf.animations || [], cls);
+        });
       });
 
       void loadCustomGlb('weapon').then((rec) => {
@@ -689,6 +872,9 @@ export function RpgWorldCanvas({
       heroModel.group.position.copy(prevPos);
       heroModel.group.rotation.y = prevRot;
       scene.add(heroModel.group);
+      const nextCfg = getHeroClassConfig(nextClass);
+      sim.maxHp = nextCfg.maxHp;
+      sim.hp = Math.min(sim.hp, nextCfg.maxHp);
       applyCustomModels();
     };
 
@@ -743,6 +929,66 @@ export function RpgWorldCanvas({
       return { mesh, x: 0, y: 1.2, z: 0, vx: 0, vz: 0, life: 0, reflected: false, active: false };
     });
 
+    // Hero Ranged Projectiles pool (Arcanist orbs & Ranger arrows)
+    const heroProjGeo = new THREE.OctahedronGeometry(0.22, 1);
+    const heroProjectiles: HeroProjectile[] = Array.from({ length: 10 }, () => {
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0x38bdf8,
+        emissive: 0x0ea5e9,
+        emissiveIntensity: 2.2,
+        roughness: 0.15,
+      });
+      const mesh = new THREE.Mesh(heroProjGeo, mat);
+      mesh.visible = false;
+      scene.add(mesh);
+      return {
+        mesh,
+        mat,
+        x: 0,
+        y: 1.2,
+        z: 0,
+        vx: 0,
+        vz: 0,
+        life: 0,
+        damage: 20,
+        colorHex: 0x38bdf8,
+        active: false,
+      };
+    });
+
+    // Pooled Floating Combat Text (14 slots)
+    const FLOATING_CAP = 14;
+    let floatingIdSeq = 1;
+    const floatingPool: WorldFloatingText[] = Array.from({ length: FLOATING_CAP }, () => ({
+      id: 0,
+      text: '',
+      kind: 'damage',
+      wx: 0,
+      wy: 0,
+      wz: 0,
+      life: 0,
+      maxLife: 0.85,
+    }));
+    let floatingCursor = 0;
+    const spawnFloatingText = (
+      wx: number,
+      wy: number,
+      wz: number,
+      text: string,
+      kind: FloatingCombatText['kind'],
+    ) => {
+      const slot = floatingPool[floatingCursor];
+      floatingCursor = (floatingCursor + 1) % FLOATING_CAP;
+      slot.id = floatingIdSeq++;
+      slot.text = text;
+      slot.kind = kind;
+      slot.wx = wx + (Math.random() - 0.5) * 0.45;
+      slot.wy = wy;
+      slot.wz = wz;
+      slot.maxLife = kind === 'parry' || kind === 'crit' ? 1.05 : 0.82;
+      slot.life = slot.maxLife;
+    };
+
     // Pooled Dropped Shards (8) & Healing Vitality Orbs (4) — zero runtime mesh allocations!
     const droppedShardPool: ShardPickup[] = Array.from({ length: 8 }, (_, idx) => {
       const mesh = new THREE.Mesh(shardGeo, shardMat);
@@ -795,10 +1041,11 @@ export function RpgWorldCanvas({
       const built = buildEnemyModel(spec.archetype, shadowTex);
       built.group.position.set(spec.x, groundHeightAt(spec.x, spec.z), spec.z);
       scene.add(built.group);
-      return {
+      const entity: EnemyEntity = {
         id: idx,
         archetype: spec.archetype,
         group: built.group,
+        rig: built,
         bodyMat: built.bodyMat,
         coreMat: built.coreMat,
         telegraphRing: built.telegraphRing,
@@ -809,6 +1056,7 @@ export function RpgWorldCanvas({
         vx: 0,
         vz: 0,
         facing: 0,
+        gaitPhase: idx * 1.1,
         state: 'patrol',
         stateTimer: 0,
         flashTimer: 0,
@@ -819,17 +1067,65 @@ export function RpgWorldCanvas({
         chargeDirX: 0,
         chargeDirZ: 1,
       };
+
+      const glbUrl =
+        spec.archetype === 'wisp' ? '/models/skeleton_mage.glb' : '/models/skeleton_warrior.glb';
+      void loadBuiltInGlb(glbUrl).then((gltf) => {
+        if (disposed || !gltf) return;
+        const clone = SkeletonUtils.clone(gltf.scene);
+        prepareGlbInstance(clone, spec.archetype === 'bastion' ? 2.15 : 1.85);
+        const clonedMats: THREE.MeshStandardMaterial[] = [];
+        clone.traverse((obj) => {
+          const mesh = obj as THREE.Mesh;
+          if (mesh.isMesh && mesh.material) {
+            if (Array.isArray(mesh.material)) {
+              mesh.material = mesh.material.map((m) => {
+                const cm = m.clone();
+                if (cm instanceof THREE.MeshStandardMaterial) clonedMats.push(cm);
+                return cm;
+              });
+            } else {
+              const cm = mesh.material.clone();
+              mesh.material = cm;
+              if (cm instanceof THREE.MeshStandardMaterial) clonedMats.push(cm);
+            }
+          }
+        });
+        built.bodyPivot.visible = false;
+        built.leftLegPivot.visible = false;
+        built.rightLegPivot.visible = false;
+        built.group.add(clone);
+        entity.glbMaterials = clonedMats;
+        if (gltf.animations && gltf.animations.length > 0) {
+          const animData = buildGlbActions(
+            clone,
+            gltf.animations,
+            spec.archetype === 'wisp' ? 'magic' : 'melee',
+          );
+          entity.mixer = animData.mixer;
+          entity.actions = animData.actions;
+          entity.activeAnim = null;
+          const idleAct = animData.actions.idle;
+          if (idleAct) {
+            idleAct.play();
+            entity.activeAnim = 'idle';
+          }
+        }
+      });
+
+      return entity;
     });
 
     // Simulation state
+    const initCfg = getHeroClassConfig(heroClassRef.current);
     const sim = {
       px: 0,
       pz: 10,
       pvx: 0,
       pvz: 0,
       facing: 0, // 0 faces -Z (toward Portal Obelisk!)
-      hp: 100,
-      maxHp: 100,
+      hp: initCfg.maxHp,
+      maxHp: initCfg.maxHp,
       stamina: 100,
       maxStamina: 100,
       shards: 0,
@@ -839,6 +1135,7 @@ export function RpgWorldCanvas({
       comboTimer: 0,
       attackTimer: 0,
       attackCooldown: 0,
+      attackShotFired: false,
       dashTimer: 0,
       dashCooldown: 0,
       skillCooldown: 0,
@@ -857,16 +1154,78 @@ export function RpgWorldCanvas({
       finishBeatTimer: 0,
       lastRunNonce: resetSignalRef.current,
       lastHudPush: 0,
+      lastMmoPush: 0,
     };
 
+    const remoteEntities = new Map<string, RemoteHeroEntity>();
+
+    const applyBiomeTheme = (nextBiome: BiomeId) => {
+      const cfg = getBiomeConfig(nextBiome);
+      skyColor.setHex(cfg.skyHex);
+      scene.background = skyColor;
+      if (scene.fog instanceof THREE.FogExp2) {
+        scene.fog.color.setHex(cfg.fogHex);
+      }
+      hemiLight.color.setHex(cfg.hemiSkyHex);
+      hemiLight.groundColor.setHex(cfg.hemiGroundHex);
+      keyLight.color.setHex(cfg.keyLightHex);
+      rimLight.color.setHex(cfg.rimLightHex);
+      portalPointLight.color.setHex(cfg.portalHex);
+      terrainMat.color.setHex(cfg.terrainTintHex);
+      courtyardMat.color.setHex(cfg.courtyardTintHex);
+      (portalCueRing.material as THREE.MeshBasicMaterial).color.setHex(cfg.portalHex);
+      (portal.core.material as THREE.MeshStandardMaterial).color.setHex(cfg.portalHex);
+      (portal.core.material as THREE.MeshStandardMaterial).emissive.setHex(cfg.portalHex);
+
+      // Tune enemies per biome (Forge turns enemy #5 into the Obsidian Titan Boss!)
+      enemies.forEach((en, idx) => {
+        const baseSpec = enemySpecs[idx];
+        const isForgeBoss = nextBiome === 'forge' && idx === 5;
+        const hpMult = nextBiome === 'caverns' ? 1.2 : nextBiome === 'forge' ? 1.35 : 1.0;
+        const nextMaxHp = isForgeBoss ? 240 : Math.round(baseSpec.hp * hpMult);
+        en.isBoss = isForgeBoss;
+        en.customLabel = isForgeBoss ? cfg.bossName : undefined;
+        en.maxHp = nextMaxHp;
+        en.hp = nextMaxHp;
+        en.x = baseSpec.x;
+        en.z = baseSpec.z;
+        en.vx = 0;
+        en.vz = 0;
+        en.state = 'patrol';
+        en.stateTimer = 0;
+        en.koTimer = 0;
+        en.group.visible = true;
+        en.group.rotation.set(0, 0, 0);
+        en.group.scale.setScalar(isForgeBoss ? 1.65 : 1.0);
+        en.group.position.set(baseSpec.x, groundHeightAt(baseSpec.x, baseSpec.z), baseSpec.z);
+        en.bodyMat.color.setHex(
+          nextBiome === 'forge'
+            ? isForgeBoss
+              ? 0x1c1917
+              : 0x3b1f1c
+            : nextBiome === 'caverns'
+              ? 0x1e293b
+              : en.archetype === 'construct'
+                ? 0x262b38
+                : en.archetype === 'wisp'
+                  ? 0x3b1f4f
+                  : 0x4b3d2d,
+        );
+      });
+    };
+
+    applyBiomeRef.current = applyBiomeTheme;
+    applyBiomeTheme(biomeRef.current);
+
     const resetWorldState = () => {
+      const cfg = getHeroClassConfig(heroClassRef.current);
       sim.px = 0;
       sim.pz = 10;
       sim.pvx = 0;
       sim.pvz = 0;
       sim.facing = 0;
-      sim.hp = 100;
-      sim.maxHp = 100;
+      sim.hp = cfg.maxHp;
+      sim.maxHp = cfg.maxHp;
       sim.stamina = 100;
       sim.maxStamina = 100;
       sim.shards = 0;
@@ -876,6 +1235,7 @@ export function RpgWorldCanvas({
       sim.comboTimer = 0;
       sim.attackTimer = 0;
       sim.attackCooldown = 0;
+      sim.attackShotFired = false;
       sim.dashTimer = 0;
       sim.dashCooldown = 0;
       sim.skillCooldown = 0;
@@ -922,6 +1282,15 @@ export function RpgWorldCanvas({
         pr.mesh.visible = false;
       });
 
+      heroProjectiles.forEach((pr) => {
+        pr.active = false;
+        pr.mesh.visible = false;
+      });
+
+      floatingPool.forEach((ft) => {
+        ft.life = 0;
+      });
+
       enemies.forEach((en, idx) => {
         const spec = enemySpecs[idx];
         en.hp = spec.hp;
@@ -929,6 +1298,7 @@ export function RpgWorldCanvas({
         en.z = spec.z;
         en.vx = 0;
         en.vz = 0;
+        en.gaitPhase = idx * 1.1;
         en.state = 'patrol';
         en.stateTimer = 0;
         en.flashTimer = 0;
@@ -938,10 +1308,18 @@ export function RpgWorldCanvas({
         en.group.position.set(spec.x, groundHeightAt(spec.x, spec.z), spec.z);
         en.group.rotation.set(0, 0, 0);
         en.group.scale.set(1, 1, 1);
+        en.rig.leftLegPivot.rotation.set(0, 0, 0);
+        en.rig.rightLegPivot.rotation.set(0, 0, 0);
+        en.rig.leftArmPivot.rotation.set(0, 0, 0);
+        en.rig.rightArmPivot.rotation.set(0, 0, 0);
+        en.rig.bodyPivot.rotation.set(0, 0, 0);
         (en.telegraphRing.material as THREE.MeshBasicMaterial).opacity = 0;
       });
+      applyBiomeTheme(biomeRef.current);
 
       onHudSyncRef.current({
+        heroClass: heroClassRef.current,
+        biome: biomeRef.current,
         hp: sim.hp,
         maxHp: sim.maxHp,
         stamina: sim.stamina,
@@ -952,11 +1330,60 @@ export function RpgWorldCanvas({
         elapsedSec: 0,
         nearPortal: false,
         dashReady: true,
+        attackCdRatio: 0,
+        dashCdRatio: 0,
+        skillCdRatio: 0,
         isBlocking: false,
         combo: 0,
         actionBadge: 'none',
         outcome: 'none',
+        enemyBars: [],
+        floatingTexts: [],
+        remoteLabels: [],
+        radar: {
+          px: sim.px,
+          pz: sim.pz,
+          facing: sim.facing,
+          enemies: enemySpecs.map((e) => ({ x: e.x, z: e.z, archetype: e.archetype })),
+          shards: worldShardCoords.map(([x, z]) => ({ x, z })),
+          peers: [],
+        },
       });
+    };
+
+    const handleEnemyDefeated = (en: EnemyEntity) => {
+      if (en.state === 'ko') return;
+      en.state = 'ko';
+      en.koTimer = 0.42;
+      sim.enemiesDefeated += 1;
+
+      const shardSlot = droppedShardPool.find((d) => d.collected);
+      if (shardSlot) {
+        const dy = groundHeightAt(en.x, en.z);
+        shardSlot.collected = false;
+        shardSlot.x = en.x;
+        shardSlot.z = en.z;
+        shardSlot.mesh.position.set(en.x, dy + 1.0, en.z);
+        shardSlot.ring.position.set(en.x, dy + 0.04, en.z);
+        shardSlot.mesh.visible = true;
+        shardSlot.ring.visible = true;
+      }
+
+      // Every 2nd KO drops an emerald Vitality Orb (+24 HP)
+      if (sim.enemiesDefeated % 2 === 0) {
+        const orbSlot = healthOrbPool.find((o) => !o.active);
+        if (orbSlot) {
+          orbSlot.active = true;
+          orbSlot.x = en.x + 0.8;
+          orbSlot.z = en.z + 0.6;
+          orbSlot.mesh.position.set(
+            orbSlot.x,
+            groundHeightAt(orbSlot.x, orbSlot.z) + 0.9,
+            orbSlot.z,
+          );
+          orbSlot.mesh.visible = true;
+        }
+      }
     };
 
     // Unified Input Hub
@@ -987,12 +1414,14 @@ export function RpgWorldCanvas({
         if (e.code === 'KeyQ' || e.code === 'KeyR') {
           skillBufferTimer = 0.14;
         }
-        if (e.code === 'KeyE' || e.code === 'KeyF' || e.code === 'KeyJ') {
+        if (e.code === 'KeyG') {
           const distPortal = Math.hypot(sim.px - 0, sim.pz - -16);
-          if (e.code === 'KeyE' && distPortal < 6.0) {
+          if (distPortal < 6.0) {
             onOpenPortalRef.current();
-            return;
           }
+          return;
+        }
+        if (e.code === 'KeyE' || e.code === 'KeyF' || e.code === 'KeyJ') {
           attackBufferTimer = 0.14;
         }
       }
@@ -1154,6 +1583,7 @@ export function RpgWorldCanvas({
             rpgAudio.playBlock(true);
             triggerTelegramHaptic('heavy');
             spawnBurst(sim.px, groundHeightAt(sim.px, sim.pz) + 1.2, sim.pz, 18, 0xfbbf24, 7.2, 1.2);
+            spawnFloatingText(sim.px, groundHeightAt(sim.px, sim.pz) + 2.1, sim.pz, 'ПАРІРУВАННЯ!', 'parry');
             if (attacker && attacker.state !== 'ko') {
               attacker.hp = Math.max(0, attacker.hp - 18);
               attacker.flashTimer = 0.12;
@@ -1164,6 +1594,7 @@ export function RpgWorldCanvas({
               const ad = Math.max(0.2, Math.hypot(adx, adz));
               attacker.vx = (adx / ad) * 11;
               attacker.vz = (adz / ad) * 11;
+              spawnFloatingText(attacker.x, groundHeightAt(attacker.x, attacker.z) + 1.9, attacker.z, '-18', 'parry');
             }
             return evalHit;
           }
@@ -1195,11 +1626,40 @@ export function RpgWorldCanvas({
           rpgAudio.playPlayerHurt();
           triggerTelegramNotification('error');
           spawnBurst(sim.px, groundHeightAt(sim.px, sim.pz) + 1.0, sim.pz, 14, 0xef4444, 5.6, 1.0);
+          spawnFloatingText(sim.px, groundHeightAt(sim.px, sim.pz) + 2.0, sim.pz, `-${evalHit.damage}`, 'damage');
           if (sim.hp <= 0) {
             sim.outcome = 'defeat';
             sim.finishBeatTimer = 0.45;
           }
           return evalHit;
+        };
+
+        const applyDamageToEnemy = (
+          en: EnemyEntity,
+          dmg: number,
+          kbX: number,
+          kbZ: number,
+          burstColor: number,
+          isCrit: boolean,
+        ) => {
+          en.hp -= dmg;
+          en.flashTimer = 0.08;
+          en.vx += kbX;
+          en.vz += kbZ;
+          sim.combo += 1;
+          sim.comboTimer = 3.2;
+          rpgAudio.playHit(en.hp <= 0 || isCrit);
+          spawnBurst(en.x, groundHeightAt(en.x, en.z) + 1.1, en.z, 12, burstColor, 6.0, 1.05);
+          spawnFloatingText(
+            en.x,
+            groundHeightAt(en.x, en.z) + 2.0,
+            en.z,
+            isCrit ? `КРИТ -${dmg}!` : `-${dmg}`,
+            isCrit ? 'crit' : 'damage',
+          );
+          if (en.hp <= 0) {
+            handleEnemyDefeated(en);
+          }
         };
 
         // Hitstop freezes simulation physics while camera shake & flashes keep ticking
@@ -1284,31 +1744,10 @@ export function RpgWorldCanvas({
               const ndz = en.z - sim.pz;
               const nd = Math.hypot(ndx, ndz);
               if (nd < 5.6) {
-                en.hp -= 32;
-                en.flashTimer = 0.12;
                 en.state = 'stunned';
                 en.stateTimer = 0.75;
                 const push = nd > 0.05 ? 12 / nd : 1;
-                en.vx += ndx * push;
-                en.vz += ndz * push;
-                sim.combo += 1;
-                sim.comboTimer = 3.2;
-                if (en.hp <= 0) {
-                  en.state = 'ko';
-                  en.koTimer = 0.42;
-                  sim.enemiesDefeated += 1;
-                  const shardSlot = droppedShardPool.find((d) => d.collected);
-                  if (shardSlot) {
-                    const dy = groundHeightAt(en.x, en.z);
-                    shardSlot.collected = false;
-                    shardSlot.x = en.x;
-                    shardSlot.z = en.z;
-                    shardSlot.mesh.position.set(en.x, dy + 1.0, en.z);
-                    shardSlot.ring.position.set(en.x, dy + 0.04, en.z);
-                    shardSlot.mesh.visible = true;
-                    shardSlot.ring.visible = true;
-                  }
-                }
+                applyDamageToEnemy(en, 32, ndx * push, ndz * push, 0x38bdf8, true);
               }
             }
           }
@@ -1345,15 +1784,18 @@ export function RpgWorldCanvas({
           }
 
           // Attack buffered trigger
+          const activeClassCfg = getHeroClassConfig(heroClassRef.current);
           if (attackBufferTimer > 0 && sim.attackCooldown <= 0 && sim.attackTimer <= 0) {
             attackBufferTimer = 0;
             sim.attackTimer = 0.34;
-            sim.attackCooldown = 0.42;
+            sim.attackCooldown = activeClassCfg.attackCooldown;
+            sim.attackShotFired = false;
             sim.scaleY = 1.12;
             sim.scaleXZ = 0.9;
             enemies.forEach((en) => {
               en.hitThisSwing = false;
             });
+            switchHeroAnim('attack', true);
             rpgAudio.playAttack();
             triggerTelegramHaptic('medium');
           }
@@ -1362,7 +1804,7 @@ export function RpgWorldCanvas({
           if (sim.dashTimer > 0) {
             sim.dashTimer = Math.max(0, sim.dashTimer - dt);
           } else {
-            const baseSpeed = heroClassRef.current === 'ranger' ? 9.8 : 8.6;
+            const baseSpeed = activeClassCfg.moveSpeed;
             const maxSpeed = sim.isBlocking ? baseSpeed * 0.55 : baseSpeed;
             const targetVx = ix * maxSpeed;
             const targetVz = iz * maxSpeed;
@@ -1428,82 +1870,137 @@ export function RpgWorldCanvas({
             heroMixer.update(dt);
           }
 
-          // Weapon swing animation & active hit window (windup 0.08 -> active 0.16 -> recovery 0.10)
+          // Procedural articulated hero limb animations (when no custom rigged GLB is active)
+          const limbDamp = 1 - Math.exp(-16 * dt);
+          if (!heroMixer) {
+            const isMoving = speedNow > 0.5;
+            const swingSin = isMoving ? Math.sin(sim.gaitPhase) : 0;
+            const idleBreath = Math.sin(elapsed * 2.4) * 0.04;
+
+            const targetLegL = sim.dashTimer > 0 ? 0.55 : swingSin * 0.68;
+            const targetLegR = sim.dashTimer > 0 ? -0.45 : -swingSin * 0.68;
+            heroModel.leftLegPivot.rotation.x = THREE.MathUtils.lerp(heroModel.leftLegPivot.rotation.x, targetLegL, limbDamp);
+            heroModel.rightLegPivot.rotation.x = THREE.MathUtils.lerp(heroModel.rightLegPivot.rotation.x, targetLegR, limbDamp);
+
+            const targetBodyLean = sim.dashTimer > 0 ? -0.35 : isMoving ? -0.1 : idleBreath * 0.5;
+            heroModel.bodyPivot.rotation.x = THREE.MathUtils.lerp(heroModel.bodyPivot.rotation.x, targetBodyLean, limbDamp);
+            heroModel.capePivot.rotation.x = THREE.MathUtils.lerp(
+              heroModel.capePivot.rotation.x,
+              sim.dashTimer > 0 ? 0.85 : isMoving ? 0.42 + Math.sin(elapsed * 9) * 0.08 : 0.14 + idleBreath,
+              limbDamp,
+            );
+
+            if (sim.isBlocking) {
+              heroModel.leftArmPivot.rotation.x = THREE.MathUtils.lerp(heroModel.leftArmPivot.rotation.x, -1.15, limbDamp);
+              heroModel.leftArmPivot.rotation.y = THREE.MathUtils.lerp(heroModel.leftArmPivot.rotation.y, 0.42, limbDamp);
+            } else if (activeClassCfg.combatMode === 'bow' && sim.attackTimer > 0) {
+              heroModel.leftArmPivot.rotation.x = THREE.MathUtils.lerp(heroModel.leftArmPivot.rotation.x, -1.35, limbDamp);
+              heroModel.leftArmPivot.rotation.y = THREE.MathUtils.lerp(heroModel.leftArmPivot.rotation.y, 0.1, limbDamp);
+            } else {
+              heroModel.leftArmPivot.rotation.x = THREE.MathUtils.lerp(heroModel.leftArmPivot.rotation.x, -swingSin * 0.55 + idleBreath, limbDamp);
+              heroModel.leftArmPivot.rotation.y = THREE.MathUtils.lerp(heroModel.leftArmPivot.rotation.y, 0, limbDamp);
+            }
+          }
+
+          // Weapon swing / ranged cast animation & active hit window
           if (sim.attackTimer > 0) {
             sim.attackTimer = Math.max(0, sim.attackTimer - dt);
             const progress = 1 - sim.attackTimer / 0.34;
-            if (progress < 0.24) {
-              heroModel.weaponPivot.rotation.y = -0.8 * (progress / 0.24);
-            } else if (progress < 0.72) {
-              const p = (progress - 0.24) / 0.48;
-              heroModel.weaponPivot.rotation.y = -0.8 + p * 2.4;
-              heroModel.weaponPivot.rotation.x = Math.sin(p * Math.PI) * 0.45;
+            if (activeClassCfg.combatMode === 'melee') {
+              if (progress < 0.24) {
+                heroModel.rightArmPivot.rotation.x = -0.95 * (progress / 0.24);
+                heroModel.weaponPivot.rotation.y = -0.8 * (progress / 0.24);
+              } else if (progress < 0.72) {
+                const p = (progress - 0.24) / 0.48;
+                heroModel.rightArmPivot.rotation.x = THREE.MathUtils.lerp(-0.95, 0.35, p);
+                heroModel.weaponPivot.rotation.y = -0.8 + p * 2.4;
+                heroModel.weaponPivot.rotation.x = Math.sin(p * Math.PI) * 0.45;
 
-              // Check enemy hits in forward arc
-              const fx = -Math.sin(sim.facing);
-              const fz = -Math.cos(sim.facing);
-              const attackReach = heroClassRef.current === 'arcanist' ? 4.4 : 3.6;
-              for (const en of enemies) {
-                if (en.state === 'ko' || en.hitThisSwing) continue;
-                const edx = en.x - sim.px;
-                const edz = en.z - sim.pz;
-                const ed = Math.hypot(edx, edz);
-                if (ed < attackReach) {
-                  const dot = ed > 0.01 ? (edx / ed) * fx + (edz / ed) * fz : 1;
-                  if (dot > 0.15 || ed < 1.6) {
-                    en.hitThisSwing = true;
-                    const baseDmg = heroClassRef.current === 'warden' ? 28 : 24;
-                    const dmg = computeComboDamage(baseDmg, sim.combo);
-                    en.hp -= dmg;
-                    en.flashTimer = 0.06;
-                    const kb = ed > 0.01 ? 8.5 / ed : 0;
-                    en.vx += edx * kb;
-                    en.vz += edz * kb;
-                    sim.combo += 1;
-                    sim.comboTimer = 3.2;
-                    sim.hitstopTimer = 0.045;
-                    sim.trauma = Math.min(1, sim.trauma + 0.35);
-                    rpgAudio.playHit(en.hp <= 0);
-                    triggerTelegramHaptic('heavy');
-                    spawnBurst(en.x, groundHeightAt(en.x, en.z) + 1.1, en.z, 14, 0xfbbf24, 6.2, 1.1);
-
-                    if (en.hp <= 0) {
-                      en.state = 'ko';
-                      en.koTimer = 0.42;
-                      sim.enemiesDefeated += 1;
-                      const shardSlot = droppedShardPool.find((d) => d.collected);
-                      if (shardSlot) {
-                        const dy = groundHeightAt(en.x, en.z);
-                        shardSlot.collected = false;
-                        shardSlot.x = en.x;
-                        shardSlot.z = en.z;
-                        shardSlot.mesh.position.set(en.x, dy + 1.0, en.z);
-                        shardSlot.ring.position.set(en.x, dy + 0.04, en.z);
-                        shardSlot.mesh.visible = true;
-                        shardSlot.ring.visible = true;
-                      }
-                      // Every 2nd KO drops an emerald Vitality Orb (+24 HP)
-                      if (sim.enemiesDefeated % 2 === 0) {
-                        const orbSlot = healthOrbPool.find((o) => !o.active);
-                        if (orbSlot) {
-                          orbSlot.active = true;
-                          orbSlot.x = en.x + 0.8;
-                          orbSlot.z = en.z + 0.6;
-                          orbSlot.mesh.position.set(orbSlot.x, groundHeightAt(orbSlot.x, orbSlot.z) + 0.9, orbSlot.z);
-                          orbSlot.mesh.visible = true;
-                        }
-                      }
+                // Check enemy hits in forward arc
+                const fx = -Math.sin(sim.facing);
+                const fz = -Math.cos(sim.facing);
+                for (const en of enemies) {
+                  if (en.state === 'ko' || en.hitThisSwing) continue;
+                  const edx = en.x - sim.px;
+                  const edz = en.z - sim.pz;
+                  const ed = Math.hypot(edx, edz);
+                  if (ed < activeClassCfg.attackReach) {
+                    const dot = ed > 0.01 ? (edx / ed) * fx + (edz / ed) * fz : 1;
+                    if (dot > 0.15 || ed < 1.6) {
+                      en.hitThisSwing = true;
+                      const dmg = computeComboDamage(activeClassCfg.baseDamage, sim.combo);
+                      const isCrit = sim.combo >= 3;
+                      const kb = ed > 0.01 ? 8.5 / ed : 0;
+                      sim.hitstopTimer = 0.045;
+                      sim.trauma = Math.min(1, sim.trauma + 0.35);
+                      triggerTelegramHaptic('heavy');
+                      applyDamageToEnemy(en, dmg, edx * kb, edz * kb, 0xfbbf24, isCrit);
                     }
                   }
                 }
+              } else {
+                const p = (progress - 0.72) / 0.28;
+                heroModel.rightArmPivot.rotation.x = THREE.MathUtils.lerp(0.35, 0, p);
+                heroModel.weaponPivot.rotation.y = THREE.MathUtils.lerp(1.6, 0, p);
+                heroModel.weaponPivot.rotation.x = 0;
               }
             } else {
-              const p = (progress - 0.72) / 0.28;
-              heroModel.weaponPivot.rotation.y = THREE.MathUtils.lerp(1.6, 0, p);
-              heroModel.weaponPivot.rotation.x = 0;
+              // Ranged / Magic attack animation (Arcanist staff thrust / Ranger bow release)
+              if (progress < 0.32) {
+                heroModel.rightArmPivot.rotation.x = -1.25 * (progress / 0.32);
+              } else {
+                heroModel.rightArmPivot.rotation.x = THREE.MathUtils.lerp(-1.25, -0.35, (progress - 0.32) / 0.68);
+                if (!sim.attackShotFired) {
+                  sim.attackShotFired = true;
+                  const slot = heroProjectiles.find((p) => !p.active);
+                  if (slot) {
+                    // Slight soft aim-assist toward enemy in front cone
+                    let dirX = -Math.sin(sim.facing);
+                    let dirZ = -Math.cos(sim.facing);
+                    let bestDist = activeClassCfg.attackReach;
+                    for (const en of enemies) {
+                      if (en.state === 'ko') continue;
+                      const edx = en.x - sim.px;
+                      const edz = en.z - sim.pz;
+                      const ed = Math.hypot(edx, edz);
+                      if (ed > 0.1 && ed < bestDist) {
+                        const dot = (edx / ed) * dirX + (edz / ed) * dirZ;
+                        if (dot > 0.45) {
+                          bestDist = ed;
+                          dirX = edx / ed;
+                          dirZ = edz / ed;
+                        }
+                      }
+                    }
+                    const isBow = activeClassCfg.combatMode === 'bow';
+                    slot.active = true;
+                    slot.colorHex = activeClassCfg.projectileColor;
+                    slot.mat.color.setHex(slot.colorHex);
+                    slot.mat.emissive.setHex(slot.colorHex);
+                    slot.x = sim.px + dirX * 0.7;
+                    slot.y = py + 1.25;
+                    slot.z = sim.pz + dirZ * 0.7;
+                    slot.vx = dirX * activeClassCfg.projectileSpeed;
+                    slot.vz = dirZ * activeClassCfg.projectileSpeed;
+                    slot.life = activeClassCfg.attackReach / activeClassCfg.projectileSpeed + 0.12;
+                    slot.damage = computeComboDamage(activeClassCfg.baseDamage, sim.combo);
+                    slot.mesh.position.set(slot.x, slot.y, slot.z);
+                    slot.mesh.rotation.y = Math.atan2(-dirX, -dirZ);
+                    slot.mesh.scale.set(isBow ? 0.38 : 1.05, isBow ? 0.38 : 1.05, isBow ? 2.1 : 1.05);
+                    slot.mesh.visible = true;
+                    spawnBurst(slot.x, slot.y, slot.z, 5, slot.colorHex, 3.5, 0.7);
+                  }
+                }
+              }
             }
           } else {
-            heroModel.weaponPivot.rotation.y = THREE.MathUtils.lerp(heroModel.weaponPivot.rotation.y, 0, 1 - Math.exp(-12 * dt));
+            const swingSin = speedNow > 0.5 && !heroMixer ? Math.sin(sim.gaitPhase) : 0;
+            heroModel.rightArmPivot.rotation.x = THREE.MathUtils.lerp(
+              heroModel.rightArmPivot.rotation.x,
+              swingSin * 0.5,
+              limbDamp,
+            );
+            heroModel.weaponPivot.rotation.y = THREE.MathUtils.lerp(heroModel.weaponPivot.rotation.y, 0, limbDamp);
             heroModel.weaponPivot.rotation.x = 0;
           }
 
@@ -1522,6 +2019,7 @@ export function RpgWorldCanvas({
                 rpgAudio.playPickup();
                 triggerTelegramHaptic('light');
                 spawnBurst(sh.x, groundHeightAt(sh.x, sh.z) + 1.0, sh.z, 12, 0x38bdf8, 5.2, 1.0);
+                spawnFloatingText(sh.x, groundHeightAt(sh.x, sh.z) + 1.8, sh.z, '+1 Уламок', 'shard');
                 if (sim.shards >= TARGET_SHARDS && sim.outcome === 'none') {
                   sim.outcome = 'victory';
                   sim.finishBeatTimer = 0.45;
@@ -1547,6 +2045,7 @@ export function RpgWorldCanvas({
               sim.actionBadgeTimer = 0.95;
               rpgAudio.playPickup();
               spawnBurst(orb.x, groundHeightAt(orb.x, orb.z) + 0.9, orb.z, 12, 0x34d399, 5.0, 1.0);
+              spawnFloatingText(orb.x, groundHeightAt(orb.x, orb.z) + 1.7, orb.z, '+24 HP', 'heal');
             }
           }
 
@@ -1564,14 +2063,26 @@ export function RpgWorldCanvas({
               continue;
             }
 
-            // Flash feedback
+            // Flash feedback (procedural + cloned GLB materials)
             if (en.flashTimer > 0) {
               en.flashTimer = Math.max(0, en.flashTimer - dt);
               en.bodyMat.emissive.setHex(0xffffff);
               en.bodyMat.emissiveIntensity = 0.9;
+              if (en.glbMaterials) {
+                for (const m of en.glbMaterials) {
+                  m.emissive.setHex(0xffffff);
+                  m.emissiveIntensity = 0.75;
+                }
+              }
             } else {
               en.bodyMat.emissive.setHex(0x000000);
               en.bodyMat.emissiveIntensity = 0;
+              if (en.glbMaterials) {
+                for (const m of en.glbMaterials) {
+                  m.emissive.setHex(en.state === 'stunned' ? 0xfbbf24 : 0x000000);
+                  m.emissiveIntensity = en.state === 'stunned' ? 0.35 : 0;
+                }
+              }
             }
 
             const dx = sim.px - en.x;
@@ -1584,8 +2095,13 @@ export function RpgWorldCanvas({
               const patrolAngle = elapsed * 0.7 + en.id * 1.4;
               const tx = en.homeX + Math.cos(patrolAngle) * 2.5;
               const tz = en.homeZ + Math.sin(patrolAngle) * 2.5;
-              en.x += (tx - en.x) * dt * 1.2;
-              en.z += (tz - en.z) * dt * 1.2;
+              const pdx = tx - en.x;
+              const pdz = tz - en.z;
+              en.x += pdx * dt * 1.2;
+              en.z += pdz * dt * 1.2;
+              if (Math.hypot(pdx, pdz) > 0.05) {
+                en.facing = Math.atan2(-pdx, -pdz);
+              }
               if (dist < 13.5) {
                 en.state = 'chase';
               }
@@ -1706,6 +2222,31 @@ export function RpgWorldCanvas({
               en.x *= (ARENA_RADIUS - 2) / eDist;
               en.z *= (ARENA_RADIUS - 2) / eDist;
             }
+            // Keep enemies out of pillars and the Portal Obelisk
+            for (const obs of obstacleCircles) {
+              const odx = en.x - obs.x;
+              const odz = en.z - obs.z;
+              const od = Math.hypot(odx, odz);
+              const minObsDist = obs.r + (en.archetype === 'bastion' ? 0.85 : 0.6);
+              if (od > 0.001 && od < minObsDist) {
+                en.x = obs.x + (odx / od) * minObsDist;
+                en.z = obs.z + (odz / od) * minObsDist;
+              }
+            }
+            // Soft separation so enemies do not stack on top of each other
+            for (const other of enemies) {
+              if (other.id <= en.id || other.state === 'ko') continue;
+              const sdx = en.x - other.x;
+              const sdz = en.z - other.z;
+              const sd = Math.hypot(sdx, sdz);
+              if (sd > 0.001 && sd < 1.55) {
+                const push = (1.55 - sd) * 0.5;
+                en.x += (sdx / sd) * push;
+                en.z += (sdz / sd) * push;
+                other.x -= (sdx / sd) * push;
+                other.z -= (sdz / sd) * push;
+              }
+            }
             en.vx *= Math.exp(-4 * dt);
             en.vz *= Math.exp(-4 * dt);
 
@@ -1713,6 +2254,97 @@ export function RpgWorldCanvas({
             const hover = en.archetype === 'wisp' ? Math.sin(elapsed * 3.5 + en.id) * 0.2 : 0;
             en.group.position.set(en.x, ey + hover, en.z);
             en.group.rotation.y = en.facing;
+
+            // Articulated enemy limb + GLB skeletal animation
+            const eSpeed = Math.hypot(en.vx, en.vz);
+            if (en.mixer && en.actions) {
+              const desiredEnemyAnim: HeroAnimState =
+                en.state === 'attack'
+                  ? 'attack'
+                  : en.state === 'windup'
+                    ? 'block'
+                    : eSpeed > 0.35 || en.state === 'patrol'
+                      ? 'run'
+                      : 'idle';
+              if (en.activeAnim !== desiredEnemyAnim) {
+                const nextAct = en.actions[desiredEnemyAnim] ?? en.actions.idle;
+                const prevAct = en.activeAnim ? (en.actions[en.activeAnim] ?? en.actions.idle) : null;
+                if (nextAct) {
+                  if (prevAct && prevAct !== nextAct) prevAct.fadeOut(0.14);
+                  nextAct.reset().fadeIn(0.12).play();
+                  en.activeAnim = desiredEnemyAnim;
+                }
+              }
+              en.mixer.update(dt);
+            } else {
+              if (eSpeed > 0.35 || en.state === 'patrol') {
+                en.gaitPhase += Math.max(2.2, eSpeed) * dt * 1.6;
+              }
+              const eSin = Math.sin(en.gaitPhase);
+              const eDamp = 1 - Math.exp(-14 * dt);
+              const isWinding = en.state === 'windup';
+              const isAttacking = en.state === 'attack';
+              en.rig.leftLegPivot.rotation.x = THREE.MathUtils.lerp(
+                en.rig.leftLegPivot.rotation.x,
+                eSpeed > 0.4 ? eSin * 0.55 : 0,
+                eDamp,
+              );
+              en.rig.rightLegPivot.rotation.x = THREE.MathUtils.lerp(
+                en.rig.rightLegPivot.rotation.x,
+                eSpeed > 0.4 ? -eSin * 0.55 : 0,
+                eDamp,
+              );
+              en.rig.rightArmPivot.rotation.x = THREE.MathUtils.lerp(
+                en.rig.rightArmPivot.rotation.x,
+                isWinding ? -1.4 : isAttacking ? 0.75 : -eSin * 0.4,
+                eDamp,
+              );
+              en.rig.leftArmPivot.rotation.x = THREE.MathUtils.lerp(
+                en.rig.leftArmPivot.rotation.x,
+                isWinding ? -0.9 : isAttacking ? 0.45 : eSin * 0.4,
+                eDamp,
+              );
+            }
+          }
+
+          // Update hero ranged projectiles (Arcanist orbs & Ranger arrows)
+          for (const pr of heroProjectiles) {
+            if (!pr.active) continue;
+            pr.life -= dt;
+            pr.x += pr.vx * dt;
+            pr.z += pr.vz * dt;
+            pr.mesh.position.set(pr.x, pr.y, pr.z);
+            if (pr.life <= 0) {
+              pr.active = false;
+              pr.mesh.visible = false;
+              continue;
+            }
+            for (const en of enemies) {
+              if (en.state === 'ko') continue;
+              if (Math.hypot(pr.x - en.x, pr.z - en.z) < 1.25) {
+                pr.active = false;
+                pr.mesh.visible = false;
+                const pd = Math.max(0.1, Math.hypot(pr.vx, pr.vz));
+                const isCrit = sim.combo >= 3;
+                applyDamageToEnemy(
+                  en,
+                  pr.damage,
+                  (pr.vx / pd) * 5.2,
+                  (pr.vz / pd) * 5.2,
+                  pr.colorHex,
+                  isCrit,
+                );
+                break;
+              }
+            }
+          }
+
+          // Tick floating combat texts upward
+          for (const ft of floatingPool) {
+            if (ft.life > 0) {
+              ft.life = Math.max(0, ft.life - dt);
+              ft.wy += 1.35 * dt;
+            }
           }
 
           // Update enemy / reflected projectiles
@@ -1733,17 +2365,9 @@ export function RpgWorldCanvas({
                 if (Math.hypot(pr.x - en.x, pr.z - en.z) < 1.1) {
                   pr.active = false;
                   pr.mesh.visible = false;
-                  en.hp -= 28;
-                  en.flashTimer = 0.1;
                   en.state = 'stunned';
                   en.stateTimer = 0.8;
-                  rpgAudio.playHit(true);
-                  spawnBurst(en.x, groundHeightAt(en.x, en.z) + 1.2, en.z, 12, 0x38bdf8, 6.0, 1.0);
-                  if (en.hp <= 0) {
-                    en.state = 'ko';
-                    en.koTimer = 0.42;
-                    sim.enemiesDefeated += 1;
-                  }
+                  applyDamageToEnemy(en, 28, 0, 0, 0x38bdf8, true);
                   break;
                 }
               }
@@ -1794,12 +2418,247 @@ export function RpgWorldCanvas({
         );
         camera.lookAt(camLookAtPos);
 
-        // Throttled HUD sync (~10Hz)
+        // Synchronize & animate remote MMO players in the same biome
+        const mmoClient = mmoClientRef?.current;
+        const activePeers = mmoClient?.peers;
+        const remoteLabels: RemotePlayerHudLabel[] = [];
+        const radarPeers: Array<{ x: number; z: number }> = [];
+
+        if (activePeers) {
+          for (const [peerId, entity] of remoteEntities.entries()) {
+            const peer = activePeers.get(peerId);
+            if (!peer || peer.biome !== biomeRef.current) {
+              scene.remove(entity.rig.group);
+              remoteEntities.delete(peerId);
+            }
+          }
+
+          const peerLerp = 1 - Math.exp(-12 * dt);
+          for (const peer of activePeers.values()) {
+            if (peer.biome !== biomeRef.current) continue;
+            let entity = remoteEntities.get(peer.id);
+            if (!entity || entity.heroClass !== peer.heroClass) {
+              if (entity) {
+                entity.mixer?.stopAllAction();
+                scene.remove(entity.rig.group);
+              }
+              const rig = buildHeroModel(peer.heroClass, shadowTex);
+              rig.group.position.set(peer.x, groundHeightAt(peer.x, peer.z), peer.z);
+              scene.add(rig.group);
+              const nextEntity: RemoteHeroEntity = {
+                id: peer.id,
+                heroClass: peer.heroClass,
+                rig,
+                x: peer.x,
+                z: peer.z,
+                facing: peer.facing,
+                gaitPhase: 0,
+                glbLoading: true,
+              };
+              remoteEntities.set(peer.id, nextEntity);
+              entity = nextEntity;
+
+              const peerCls = peer.heroClass;
+              void loadBuiltInGlb(`/models/${peerCls}.glb`).then((gltf) => {
+                if (disposed || remoteEntities.get(peer.id) !== nextEntity || !gltf) return;
+                const clone = SkeletonUtils.clone(gltf.scene);
+                prepareGlbInstance(clone, 1.95, peerCls);
+                nextEntity.rig.customBodySlot.add(clone);
+                nextEntity.rig.proceduralBody.visible = false;
+                nextEntity.rig.defaultWeaponGroup.visible = false;
+                if (gltf.animations && gltf.animations.length > 0) {
+                  const built = buildGlbActions(
+                    clone,
+                    gltf.animations,
+                    getHeroClassConfig(peerCls).combatMode,
+                  );
+                  nextEntity.mixer = built.mixer;
+                  nextEntity.actions = built.actions;
+                  nextEntity.activeAnim = null;
+                  const idleAct = built.actions.idle;
+                  if (idleAct) {
+                    idleAct.play();
+                    nextEntity.activeAnim = 'idle';
+                  }
+                }
+              });
+            }
+            const moveDist = Math.hypot(peer.x - entity.x, peer.z - entity.z);
+            entity.x = THREE.MathUtils.lerp(entity.x, peer.x, peerLerp);
+            entity.z = THREE.MathUtils.lerp(entity.z, peer.z, peerLerp);
+            let angleDiff = peer.facing - entity.facing;
+            while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
+            while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+            entity.facing += angleDiff * peerLerp;
+
+            const ry = groundHeightAt(entity.x, entity.z);
+            entity.rig.group.position.set(entity.x, ry, entity.z);
+            entity.rig.group.rotation.y = entity.facing;
+            entity.rig.shieldMesh.visible = peer.anim === 'block';
+
+            if (entity.mixer && entity.actions) {
+              const desiredPeerAnim: HeroAnimState =
+                peer.anim === 'attack' || peer.anim === 'block'
+                  ? peer.anim
+                  : peer.anim === 'run' || moveDist > 0.08
+                    ? 'run'
+                    : 'idle';
+              if (entity.activeAnim !== desiredPeerAnim) {
+                const nextAct = entity.actions[desiredPeerAnim] ?? entity.actions.idle;
+                const prevAct = entity.activeAnim ? (entity.actions[entity.activeAnim] ?? entity.actions.idle) : null;
+                if (nextAct) {
+                  if (prevAct && prevAct !== nextAct) prevAct.fadeOut(0.14);
+                  nextAct.reset().fadeIn(0.12).play();
+                  entity.activeAnim = desiredPeerAnim;
+                }
+              }
+              entity.mixer.update(dt);
+            } else if (peer.anim === 'run' || moveDist > 0.08) {
+              entity.gaitPhase += dt * 11;
+              const s = Math.sin(entity.gaitPhase);
+              entity.rig.leftLegPivot.rotation.x = s * 0.6;
+              entity.rig.rightLegPivot.rotation.x = -s * 0.6;
+              entity.rig.leftArmPivot.rotation.x = -s * 0.48;
+              entity.rig.rightArmPivot.rotation.x = peer.anim === 'attack' ? -0.9 : s * 0.48;
+              entity.rig.capePivot.rotation.x = 0.4;
+            } else {
+              entity.rig.leftLegPivot.rotation.x = THREE.MathUtils.lerp(entity.rig.leftLegPivot.rotation.x, 0, peerLerp);
+              entity.rig.rightLegPivot.rotation.x = THREE.MathUtils.lerp(entity.rig.rightLegPivot.rotation.x, 0, peerLerp);
+              entity.rig.leftArmPivot.rotation.x = THREE.MathUtils.lerp(
+                entity.rig.leftArmPivot.rotation.x,
+                peer.anim === 'block' ? -1.1 : 0,
+                peerLerp,
+              );
+              entity.rig.rightArmPivot.rotation.x = THREE.MathUtils.lerp(
+                entity.rig.rightArmPivot.rotation.x,
+                peer.anim === 'attack' ? -0.9 : 0,
+                peerLerp,
+              );
+              entity.rig.capePivot.rotation.x = 0.14;
+            }
+            radarPeers.push({ x: entity.x, z: entity.z });
+          }
+        }
+
+        // Throttled HUD sync (~13Hz) + WebSocket MMO state publish
         const nowMs = performance.now();
-        if (nowMs - sim.lastHudPush > 95) {
+        if (mmoClient && nowMs - sim.lastMmoPush > 70) {
+          sim.lastMmoPush = nowMs;
+          const speedNowMmo = Math.hypot(sim.pvx, sim.pvz);
+          const localAnim: HeroAnimState =
+            sim.attackTimer > 0
+              ? 'attack'
+              : sim.isBlocking
+                ? 'block'
+                : speedNowMmo > 0.5
+                  ? 'run'
+                  : 'idle';
+          mmoClient.sendState({
+            name: heroNameRef.current,
+            heroClass: heroClassRef.current,
+            biome: biomeRef.current,
+            level: heroLevelRef.current,
+            x: Number(sim.px.toFixed(2)),
+            z: Number(sim.pz.toFixed(2)),
+            facing: Number(sim.facing.toFixed(3)),
+            anim: localAnim,
+            hp: Math.round(sim.hp),
+            maxHp: sim.maxHp,
+          });
+        }
+
+        if (nowMs - sim.lastHudPush > 75) {
           sim.lastHudPush = nowMs;
           const nearPortal = Math.hypot(sim.px - 0, sim.pz - -16) < 6.0;
+          const enemyBars: EnemyHudBar[] = [];
+          const radarEnemies: Array<{ x: number; z: number; archetype: EnemyArchetype }> = [];
+          for (const en of enemies) {
+            if (en.state === 'ko') continue;
+            radarEnemies.push({ x: en.x, z: en.z, archetype: en.archetype });
+            const dHero = Math.hypot(en.x - sim.px, en.z - sim.pz);
+            if (dHero <= 22 || en.hp < en.maxHp || en.isBoss) {
+              const barY =
+                groundHeightAt(en.x, en.z) +
+                (en.isBoss ? 4.0 : en.archetype === 'bastion' ? 2.65 : 2.35);
+              _v3.set(en.x, barY, en.z).project(camera);
+              if (_v3.z >= -1 && _v3.z <= 1) {
+                const xPct = (_v3.x * 0.5 + 0.5) * 100;
+                const yPct = (-_v3.y * 0.5 + 0.5) * 100;
+                if (xPct > 4 && xPct < 96 && yPct > 6 && yPct < 90) {
+                  enemyBars.push({
+                    id: en.id,
+                    label:
+                      en.customLabel ||
+                      (en.archetype === 'bastion'
+                        ? 'Бастіон'
+                        : en.archetype === 'wisp'
+                          ? 'Дух'
+                          : 'Вартовий'),
+                    hp: Math.max(0, Math.round(en.hp)),
+                    maxHp: en.maxHp,
+                    xPct,
+                    yPct,
+                  });
+                }
+              }
+            }
+          }
+
+          if (activePeers) {
+            for (const peer of activePeers.values()) {
+              if (peer.biome !== biomeRef.current) continue;
+              const entity = remoteEntities.get(peer.id);
+              const rx = entity ? entity.x : peer.x;
+              const rz = entity ? entity.z : peer.z;
+              _v3.set(rx, groundHeightAt(rx, rz) + 2.35, rz).project(camera);
+              if (_v3.z >= -1 && _v3.z <= 1) {
+                const xPct = (_v3.x * 0.5 + 0.5) * 100;
+                const yPct = (-_v3.y * 0.5 + 0.5) * 100;
+                if (xPct > 4 && xPct < 96 && yPct > 6 && yPct < 90) {
+                  remoteLabels.push({
+                    id: peer.id,
+                    name: peer.name,
+                    level: peer.level,
+                    heroClass: peer.heroClass,
+                    xPct,
+                    yPct,
+                  });
+                }
+              }
+            }
+          }
+
+          const floatingTexts: FloatingCombatText[] = [];
+          for (const ft of floatingPool) {
+            if (ft.life <= 0) continue;
+            _v3.set(ft.wx, ft.wy, ft.wz).project(camera);
+            if (_v3.z >= -1 && _v3.z <= 1) {
+              const xPct = (_v3.x * 0.5 + 0.5) * 100;
+              const yPct = (-_v3.y * 0.5 + 0.5) * 100;
+              if (xPct > 3 && xPct < 97 && yPct > 4 && yPct < 94) {
+                floatingTexts.push({
+                  id: ft.id,
+                  text: ft.text,
+                  kind: ft.kind,
+                  xPct,
+                  yPct,
+                  alpha: Math.min(1, (ft.life / ft.maxLife) * 1.4),
+                });
+              }
+            }
+          }
+
+          const radarShards: Array<{ x: number; z: number }> = [];
+          for (const sh of shardsList) {
+            if (!sh.collected) radarShards.push({ x: sh.x, z: sh.z });
+          }
+          for (const sh of droppedShardPool) {
+            if (!sh.collected) radarShards.push({ x: sh.x, z: sh.z });
+          }
+
           onHudSyncRef.current({
+            heroClass: heroClassRef.current,
+            biome: biomeRef.current,
             hp: Math.round(sim.hp),
             maxHp: sim.maxHp,
             stamina: Math.round(sim.stamina),
@@ -1810,10 +2669,24 @@ export function RpgWorldCanvas({
             elapsedSec: Math.round(sim.elapsedSec),
             nearPortal,
             dashReady: sim.dashCooldown <= 0,
+            attackCdRatio: Math.min(1, sim.attackCooldown / Math.max(0.01, getHeroClassConfig(heroClassRef.current).attackCooldown)),
+            dashCdRatio: Math.min(1, sim.dashCooldown / 1.0),
+            skillCdRatio: Math.min(1, sim.skillCooldown / 2.6),
             isBlocking: sim.isBlocking,
             combo: sim.combo,
             actionBadge: sim.actionBadge,
             outcome: sim.outcome,
+            enemyBars,
+            floatingTexts,
+            remoteLabels,
+            radar: {
+              px: sim.px,
+              pz: sim.pz,
+              facing: sim.facing,
+              enemies: radarEnemies,
+              shards: radarShards,
+              peers: radarPeers,
+            },
           });
         }
       }

@@ -92,9 +92,9 @@ export function GestureOverlay({ inputBridgeRef, active }: GestureOverlayProps) 
     }
 
     const isRightClick = e.pointerType === 'mouse' && e.button === 2;
-    const isMoveZone = !isRightClick && e.clientX < window.innerWidth * 0.5;
+    const isTouchMoveZone = e.pointerType !== 'mouse' && !isRightClick && e.clientX < window.innerWidth * 0.5;
 
-    if (isMoveZone) {
+    if (isTouchMoveZone) {
       const ptr: TrackedPointer = {
         zone: 'move',
         startX: e.clientX,

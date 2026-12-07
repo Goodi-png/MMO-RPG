@@ -14,6 +14,12 @@ import { Award, CheckCircle2, LogIn, LogOut, Save, Trophy, User, X } from 'lucid
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import type { HeroClass } from '../game/rules';
 
+const CLASS_LABELS: Record<HeroClass, string> = {
+  warden: 'Вартовий',
+  arcanist: 'Арканіст',
+  ranger: 'Слідопит',
+};
+
 export interface JournalDoc {
   id: string;
   questId: string;
@@ -68,18 +74,27 @@ export function ProfileModal({
 }: ProfileModalProps) {
   const [journal, setJournal] = useState<JournalDoc[]>([]);
   const [leaderboard, setLeaderboard] = useState<LeaderboardRow[]>([]);
+  const [leaderboardError, setLeaderboardError] = useState(false);
+  const [leaderboardLocalMode, setLeaderboardLocalMode] = useState(false);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
 
   useEffect(() => {
+    setLeaderboardError(false);
     fetch('/api/rpg/leaderboard')
-      .then((r) => r.json())
+      .then(async (r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json() as Promise<{ leaders?: LeaderboardRow[]; localMode?: boolean }>;
+      })
       .then((data) => {
+        setLeaderboardLocalMode(Boolean(data.localMode));
         if (Array.isArray(data.leaders)) {
           setLeaderboard(data.leaders);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        setLeaderboardError(true);
+      });
   }, [bestScore]);
 
   useEffect(() => {
@@ -202,7 +217,7 @@ export function ProfileModal({
               <div className="rounded-lg border border-slate-800 bg-[#090d16] p-3">
                 <div className="text-[11px] text-slate-400">Рівень · Клас</div>
                 <div className="mt-1 font-mono-num text-base font-bold text-amber-300">
-                  {level} · {heroClass}
+                  {level} · {CLASS_LABELS[heroClass]}
                 </div>
               </div>
               <div className="rounded-lg border border-slate-800 bg-[#090d16] p-3">
@@ -303,9 +318,15 @@ export function ProfileModal({
                 Зала Слави (Cloud SQL PostgreSQL)
               </h3>
             </div>
-            {leaderboard.length === 0 ? (
+            {leaderboardError ? (
+              <p className="rounded-lg border border-rose-500/35 bg-rose-950/30 p-4 text-xs text-rose-200">
+                Не вдалося завантажити глобальну таблицю лідерів. Ваш локальний рекорд: {bestScore}.
+              </p>
+            ) : leaderboard.length === 0 ? (
               <p className="rounded-lg border border-slate-800 bg-[#0c111d] p-4 text-xs text-slate-400">
-                Поки немає збережених рекордів. Завершіть свій перший забіг і збережіть результат!
+                {leaderboardLocalMode
+                  ? `Локальний режим (без Cloud SQL). Ваш найкращий локальний рахунок: ${bestScore}.`
+                  : 'Поки немає збережених рекордів. Завершіть свій перший забіг і збережіть результат!'}
               </p>
             ) : (
               <div className="overflow-hidden rounded-lg border border-slate-800 bg-[#0c111d]">

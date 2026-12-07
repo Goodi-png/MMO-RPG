@@ -1,0 +1,10 @@
+3D Character & Enemy Models in this folder:
+- warden.glb (Knight.glb), arcanist.glb (Mage.glb), ranger.glb (Rogue_Hooded.glb):
+  KayKit : Adventurers Character Pack (1.0) by Kay Lousberg (www.kaylousberg.com)
+  License: Creative Commons Zero (CC0 1.0 Universal)
+  Source: https://github.com/KayKit-Game-Assets/KayKit-Character-Pack-Adventures-1.0
+
+- skeleton_warrior.glb (Skeleton_Warrior.glb), skeleton_mage.glb (Skeleton_Mage.glb):
+  KayKit : Skeletons Character Pack (1.0) by Kay Lousberg (www.kaylousberg.com)
+  License: Creative Commons Zero (CC0 1.0 Universal)
+  Source: https://github.com/KayKit-Game-Assets/KayKit-Character-Pack-Skeletons-1.0

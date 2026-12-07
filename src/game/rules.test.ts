@@ -9,8 +9,8 @@ import {
   cosineSimilarity,
   parseTelegramInitData,
   rankByCosineSimilarity,
-  verifyTelegramInitData,
 } from './rules.ts';
+import { verifyTelegramInitData } from '../server/telegramCrypto.ts';
 
 test('clampDt caps frame delta at 0.05s and rejects negatives', () => {
   assert.equal(clampDt(0.016), 0.016);
@@ -119,6 +119,8 @@ test('resolveBotCombatTurn handles attack, guard, victory XP level-up, and defea
 import {
   computeComboDamage,
   evaluateIncomingHit,
+  getBiomeConfig,
+  getHeroClassConfig,
   pickAnimationClipName,
   searchLoreCatalogFallback,
 } from './rules.ts';
@@ -180,5 +182,47 @@ test('pickAnimationClipName matches Mixamo/Tripo/Meshy clip names accurately', (
   assert.equal(pickAnimationClipName(clips, 'run'), 'Fast_Run');
   assert.equal(pickAnimationClipName(clips, 'block'), 'Shield_Guard');
   assert.equal(pickAnimationClipName([], 'idle'), null);
+
+  const kaykitClips = [
+    '2H_Melee_Idle',
+    '1H_Melee_Attack_Chop',
+    '2H_Ranged_Shoot',
+    'Blocking',
+    'Idle',
+    'Running_A',
+    'Spellcast_Shoot',
+  ];
+  assert.equal(pickAnimationClipName(kaykitClips, 'idle'), 'Idle');
+  assert.equal(pickAnimationClipName(kaykitClips, 'run'), 'Running_A');
+  assert.equal(pickAnimationClipName(kaykitClips, 'block'), 'Blocking');
+  assert.equal(pickAnimationClipName(kaykitClips, 'attack', 'melee'), '1H_Melee_Attack_Chop');
+  assert.equal(pickAnimationClipName(kaykitClips, 'attack', 'magic'), 'Spellcast_Shoot');
+  assert.equal(pickAnimationClipName(kaykitClips, 'attack', 'bow'), '2H_Ranged_Shoot');
+});
+
+test('getHeroClassConfig differentiates melee warden, magic arcanist, and ranged bow ranger', () => {
+  const warden = getHeroClassConfig('warden');
+  const arcanist = getHeroClassConfig('arcanist');
+  const ranger = getHeroClassConfig('ranger');
+
+  assert.equal(warden.combatMode, 'melee');
+  assert.ok(warden.maxHp > ranger.maxHp);
+  assert.equal(arcanist.combatMode, 'magic');
+  assert.ok(arcanist.projectileSpeed > 0);
+  assert.equal(ranger.combatMode, 'bow');
+  assert.ok(ranger.moveSpeed > warden.moveSpeed);
+  assert.ok(ranger.attackCooldown < warden.attackCooldown);
+});
+
+test('getBiomeConfig returns distinct atmosphere and boss settings per 3D biome', () => {
+  const citadel = getBiomeConfig('citadel');
+  const caverns = getBiomeConfig('caverns');
+  const forge = getBiomeConfig('forge');
+
+  assert.equal(citadel.hasBoss, false);
+  assert.equal(caverns.id, 'caverns');
+  assert.notEqual(caverns.skyHex, citadel.skyHex);
+  assert.equal(forge.hasBoss, true);
+  assert.equal(forge.bossName, 'Обсидіановий Титан');
 });
 

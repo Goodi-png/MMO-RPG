@@ -15,10 +15,34 @@ interface TitleOverlayProps {
   onSignOut: () => Promise<void>;
 }
 
-const CLASS_OPTIONS: Array<{ id: HeroClass; label: string; role: string }> = [
-  { id: 'warden', label: 'Вартовий', role: 'Меч · Висока міць' },
-  { id: 'arcanist', label: 'Арканіст', role: 'Посох · Дальній удар' },
-  { id: 'ranger', label: 'Слідопит', role: 'Лук · Висока швидкість' },
+const CLASS_OPTIONS: Array<{
+  id: HeroClass;
+  label: string;
+  role: string;
+  stats: string;
+  accent: string;
+}> = [
+  {
+    id: 'warden',
+    label: 'Вартовий',
+    role: 'Меч і щит · Ближній бій',
+    stats: '120 HP · Потужний удар',
+    accent: 'text-amber-300',
+  },
+  {
+    id: 'arcanist',
+    label: 'Арканіст',
+    role: 'Посох · Ефірні снаряди',
+    stats: '95 HP · Магічні сфери',
+    accent: 'text-sky-300',
+  },
+  {
+    id: 'ranger',
+    label: 'Слідопит',
+    role: 'Лук · Стріли й мобільність',
+    stats: '100 HP · Швидкі стріли',
+    accent: 'text-emerald-300',
+  },
 ];
 
 export function TitleOverlay({
@@ -34,6 +58,14 @@ export function TitleOverlay({
 }: TitleOverlayProps) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLButtonElement ||
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLAnchorElement
+      ) {
+        return;
+      }
       if (e.code === 'Enter' || e.code === 'Space') {
         e.preventDefault();
         onStart();
@@ -118,7 +150,10 @@ export function TitleOverlay({
                     }`}
                   >
                     <div className="text-sm font-semibold whitespace-nowrap">{opt.label}</div>
-                    <div className="text-[11px] text-slate-400 whitespace-nowrap">{opt.role}</div>
+                    <div className="text-[11px] text-slate-300 whitespace-nowrap">{opt.role}</div>
+                    <div className={`mt-0.5 text-[10px] font-medium whitespace-nowrap ${opt.accent}`}>
+                      {opt.stats}
+                    </div>
                   </button>
                 );
               })}

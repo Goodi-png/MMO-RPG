@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Compass, Loader2, Play, Square, X } from 'lucide-react';
 import { LORE_CATALOG } from '../data/loreCatalog';
+import { getBiomeConfig, type BiomeId } from '../game/rules';
 import { startGenieWorld, type GenieMoveKey, type GenieWorldHandle } from '../lib/genieClient';
 
 interface GeniePortalModalProps {
+  currentBiome: BiomeId;
+  onSelectBiome: (biome: BiomeId) => void;
   initialPrompt?: string;
   onClose: () => void;
 }
+
+const BIOME_IDS: BiomeId[] = ['citadel', 'caverns', 'forge'];
 
 const PORTAL_WORLDS = LORE_CATALOG.filter((item) => item.category === 'portal' || item.category === 'biome');
 
@@ -21,7 +26,12 @@ const KEY_MAP: Record<string, GenieMoveKey> = {
   ArrowRight: 'arrow_right',
 };
 
-export function GeniePortalModal({ initialPrompt, onClose }: GeniePortalModalProps) {
+export function GeniePortalModal({
+  currentBiome,
+  onSelectBiome,
+  initialPrompt,
+  onClose,
+}: GeniePortalModalProps) {
   const [prompt, setPrompt] = useState(
     initialPrompt || PORTAL_WORLDS[0].worldPrompt,
   );
@@ -170,7 +180,7 @@ export function GeniePortalModal({ initialPrompt, onClose }: GeniePortalModalPro
           <div className="flex items-center gap-2.5">
             <Compass className="h-5 w-5 text-sky-400" />
             <h2 className="font-display text-xl font-bold text-amber-100">
-              Живий Портал Світів (Genie 4)
+              Портал Світів · 3D Біоми та Genie 4
             </h2>
           </div>
           <div className="flex items-center gap-3">
@@ -191,6 +201,54 @@ export function GeniePortalModal({ initialPrompt, onClose }: GeniePortalModalPro
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+          {/* Free Instant 3D Biomes */}
+          <div className="rounded-xl border border-emerald-500/30 bg-[#0b101b] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-emerald-200">
+                Миттєвий 3D-Портал (Безкоштовно · Локальний рушій)
+              </h3>
+              <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                Без API-ключа
+              </span>
+            </div>
+            <div className="grid gap-2.5 sm:grid-cols-3">
+              {BIOME_IDS.map((id) => {
+                const cfg = getBiomeConfig(id);
+                const active = currentBiome === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      onSelectBiome(id);
+                      void handleClose();
+                    }}
+                    className={`rounded-lg border p-3 text-left transition-colors ${
+                      active
+                        ? 'border-amber-400 bg-amber-500/15'
+                        : 'border-slate-700 bg-[#111827] hover:border-sky-400/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-xs font-bold text-white">{cfg.name}</span>
+                      {cfg.hasBoss && (
+                        <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[9px] font-bold text-rose-300">
+                          БОС
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-[11px] leading-snug text-slate-400">
+                      {cfg.subtitle}
+                    </p>
+                    <div className="mt-2 text-[11px] font-semibold text-sky-300">
+                      {active ? '✓ Ви тут' : 'Перейти в біом →'}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* WebRTC Video Viewport */}
           <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-slate-800 bg-[#080c14]">
             <video

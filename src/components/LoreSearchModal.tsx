@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { BookOpen, Compass, ImagePlus, Loader2, Search, X } from 'lucide-react';
 import { LORE_CATALOG, type LoreEntry } from '../data/loreCatalog';
+import { searchLoreCatalogFallback } from '../game/rules';
 
 interface RankedLoreResult extends LoreEntry {
   similarity?: number;
@@ -72,12 +73,22 @@ export function LoreSearchModal({
         error?: string;
       };
       if (!res.ok || !data.results) {
+        if (query.trim() && !imageBase64) {
+          setResults(searchLoreCatalogFallback(query.trim(), LORE_CATALOG, 6));
+          setNoticeMsg('Пошук виконано за локальним кодексом (безкоштовний офлайн-режим).');
+          return;
+        }
         throw new Error(data.error || 'Помилка семантичного пошуку.');
       }
       setResults(data.results);
       if (data.notice) setNoticeMsg(data.notice);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Помилка пошуку.');
+      if (query.trim() && !imageBase64) {
+        setResults(searchLoreCatalogFallback(query.trim(), LORE_CATALOG, 6));
+        setNoticeMsg('Пошук виконано за локальним кодексом (офлайн-режим).');
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Помилка пошуку.');
+      }
     } finally {
       setLoading(false);
     }

@@ -29,7 +29,8 @@ import {
   type HudSnapshot,
   type InputBridge,
 } from './game/RpgWorldCanvas';
-import { applyXpGain, computeRunScore, type HeroClass } from './game/rules';
+import { applyXpGain, computeRunScore, type BiomeId, type HeroClass } from './game/rules';
+import { MmoWebSocketClient, type MmoChatMessage } from './lib/mmoClient';
 import {
   auth,
   checkGmailRedirectResult,
@@ -42,8 +43,10 @@ import {
 import { initTelegramWebApp, type TelegramEnvironmentState } from './lib/telegram';
 
 const INITIAL_HUD: HudSnapshot = {
-  hp: 100,
-  maxHp: 100,
+  heroClass: 'warden',
+  biome: 'citadel',
+  hp: 120,
+  maxHp: 120,
   stamina: 100,
   maxStamina: 100,
   shards: 0,
@@ -52,25 +55,71 @@ const INITIAL_HUD: HudSnapshot = {
   elapsedSec: 0,
   nearPortal: false,
   dashReady: true,
+  attackCdRatio: 0,
+  dashCdRatio: 0,
+  skillCdRatio: 0,
   isBlocking: false,
   combo: 0,
   actionBadge: 'none',
   outcome: 'none',
+  enemyBars: [],
+  floatingTexts: [],
+  remoteLabels: [],
+  radar: {
+    px: 0,
+    pz: 10,
+    facing: 0,
+    enemies: [],
+    shards: [],
+    peers: [],
+  },
 };
 
+const LOCAL_PROGRESS_KEY = 'etheria-local-progress-v1';
+
+interface LocalProgress {
+  heroName?: string;
+  heroClass?: HeroClass;
+  level?: number;
+  xp?: number;
+  totalShards?: number;
+  totalEnemies?: number;
+  bestScore?: number;
+}
+
+function readLocalProgress(): LocalProgress {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(LOCAL_PROGRESS_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as LocalProgress;
+  } catch {
+    return {};
+  }
+}
+
 export default function App() {
+  const savedLocal = useRef<LocalProgress | null>(null);
+  if (savedLocal.current === null) {
+    savedLocal.current = readLocalProgress();
+  }
+
   const autostart =
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('autostart') === '1';
 
   const [phase, setPhase] = useState<GamePhase>(autostart ? 'playing' : 'title');
-  const [heroClass, setHeroClass] = useState<HeroClass>('warden');
-  const [heroName, setHeroName] = useState('Мандрівник');
-  const [level, setLevel] = useState(1);
-  const [xp, setXp] = useState(0);
-  const [totalShards, setTotalShards] = useState(0);
-  const [totalEnemies, setTotalEnemies] = useState(0);
-  const [bestScore, setBestScore] = useState(0);
+  const [heroClass, setHeroClass] = useState<HeroClass>(
+    savedLocal.current.heroClass && ['warden', 'arcanist', 'ranger'].includes(savedLocal.current.heroClass)
+      ? savedLocal.current.heroClass
+      : 'warden',
+  );
+  const [heroName, setHeroName] = useState(savedLocal.current.heroName || 'Мандрівник');
+  const [level, setLevel] = useState(Math.max(1, savedLocal.current.level || 1));
+  const [xp, setXp] = useState(Math.max(0, savedLocal.current.xp || 0));
+  const [totalShards, setTotalShards] = useState(Math.max(0, savedLocal.current.totalShards || 0));
+  const [totalEnemies, setTotalEnemies] = useState(Math.max(0, savedLocal.current.totalEnemies || 0));
+  const [bestScore, setBestScore] = useState(Math.max(0, savedLocal.current.bestScore || 0));
   const [runNonce, setRunNonce] = useState(1);
   const [customModelsVersion, setCustomModelsVersion] = useState(0);
 
@@ -84,8 +133,13 @@ export default function App() {
   } | null>(null);
 
   const [muted, setMuted] = useState(false);
+  const [biome, setBiome] = useState<BiomeId>('citadel');
   const [activePanel, setActivePanel] = useState<ActivePanel>('none');
+  const [menuOpen, setMenuOpen] = useState(false);
   const [geniePrompt, setGeniePrompt] = useState<string | undefined>(undefined);
+  const [onlineCount, setOnlineCount] = useState(1);
+  const [chatMessages, setChatMessages] = useState<MmoChatMessage[]>([]);
+  const mmoClientRef = useRef<MmoWebSocketClient | null>(null);
 
   const [user, setUser] = useState<FirebaseUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -119,10 +173,52 @@ export default function App() {
     dashDirY: 0,
   });
 
+  // Persist local progress so free / offline play keeps character progression across refreshes
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        LOCAL_PROGRESS_KEY,
+        JSON.stringify({
+          heroName,
+          heroClass,
+          level,
+          xp,
+          totalShards,
+          totalEnemies,
+          bestScore,
+        }),
+      );
+    } catch {
+      // Ignore storage quota or private mode failures
+    }
+  }, [bestScore, heroClass, heroName, level, totalEnemies, totalShards, xp]);
+
   // Sync body state attribute for accessibility & verification
   useEffect(() => {
     document.body.dataset.state = phase;
   }, [phase]);
+
+  // Free WebSocket MMO connection (/ws/mmo)
+  useEffect(() => {
+    const client = new MmoWebSocketClient(
+      () => {
+        setOnlineCount(1 + client.peers.size);
+      },
+      (msg) => {
+        setChatMessages((prev) => [...prev.slice(-24), msg]);
+      },
+    );
+    mmoClientRef.current = client;
+    client.connect({ name: heroName, heroClass, biome, level });
+    return () => {
+      client.disconnect();
+      mmoClientRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    mmoClientRef.current?.sendHello({ name: heroName, heroClass, biome, level });
+  }, [biome, heroClass, heroName, level]);
 
   // Initialize Telegram WebApp + public server config + Firestore startup connection check
   useEffect(() => {
@@ -336,11 +432,21 @@ export default function App() {
   const handleStart = useCallback(() => {
     setRunResult(null);
     setActivePanel('none');
+    setMenuOpen(false);
     setRunNonce((n) => n + 1);
     setPhase('playing');
   }, []);
 
+  const handleReturnToTitle = useCallback(() => {
+    setRunResult(null);
+    setActivePanel('none');
+    setMenuOpen(false);
+    setRunNonce((n) => n + 1);
+    setPhase('title');
+  }, []);
+
   const handleTogglePause = useCallback(() => {
+    setMenuOpen(false);
     setPhase((prev) => {
       if (prev === 'playing') return 'paused';
       if (prev === 'paused') return 'playing';
@@ -444,18 +550,22 @@ export default function App() {
     ? `${tgState.user.first_name}${tgState.user.username ? ` (@${tgState.user.username})` : ''}`
     : null;
 
-  // Pause simulation cleanly while modals are open
+  // Pause simulation cleanly while modals or the dropdown menu are open
   const simulationPhase: GamePhase =
-    phase === 'playing' && activePanel !== 'none' ? 'paused' : phase;
+    phase === 'playing' && (activePanel !== 'none' || menuOpen) ? 'paused' : phase;
 
   return (
     <main className="relative h-full w-full overflow-hidden bg-[#0b0f17]">
       <RpgWorldCanvas
         phase={simulationPhase}
         heroClass={heroClass}
+        heroName={heroName}
+        heroLevel={level}
+        biome={biome}
         runNonce={runNonce}
         customModelsVersion={customModelsVersion}
         inputBridgeRef={inputBridgeRef}
+        mmoClientRef={mmoClientRef}
         onHudSync={setHud}
         onRunEnd={(res) => void handleRunEnd(res)}
         onOpenPortal={() => setActivePanel('genie')}
@@ -484,10 +594,15 @@ export default function App() {
           userEmail={user?.email || null}
           muted={muted}
           activePanel={activePanel}
+          menuOpen={menuOpen}
+          onlineCount={onlineCount}
+          chatMessages={chatMessages}
+          onSendChat={(text) => mmoClientRef.current?.sendChat(text)}
           inputBridgeRef={inputBridgeRef}
           onToggleMute={handleToggleMute}
           onTogglePause={handleTogglePause}
           onOpenPanel={setActivePanel}
+          onMenuOpenChange={setMenuOpen}
         />
       )}
 
@@ -502,10 +617,7 @@ export default function App() {
           bestScore={bestScore}
           onResume={() => setPhase('playing')}
           onRestart={handleStart}
-          onTitle={() => {
-            setActivePanel('none');
-            setPhase('title');
-          }}
+          onTitle={handleReturnToTitle}
         />
       )}
 
@@ -520,15 +632,14 @@ export default function App() {
           bestScore={bestScore}
           onResume={() => setPhase('playing')}
           onRestart={handleStart}
-          onTitle={() => {
-            setActivePanel('none');
-            setPhase('title');
-          }}
+          onTitle={handleReturnToTitle}
         />
       )}
 
       {activePanel === 'genie' && (
         <GeniePortalModal
+          currentBiome={biome}
+          onSelectBiome={(nextBiome) => setBiome(nextBiome)}
           initialPrompt={geniePrompt}
           onClose={() => setActivePanel('none')}
         />

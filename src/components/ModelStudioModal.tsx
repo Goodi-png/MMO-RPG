@@ -234,14 +234,13 @@ export function ModelStudioModal({ onModelsUpdated, onClose }: ModelStudioModalP
             </div>
           </div>
 
-          {/* Workflow guide */}
+          {/* Free workflow guide */}
           <div className="rounded-lg border border-slate-800/80 bg-[#090d16] p-3.5 text-[11px] leading-relaxed text-slate-400 space-y-1">
             <p className="font-semibold text-slate-200">
-              Безкоштовний пайплайн (Варіант 3):
+              Безкоштовні джерела 3D-моделей та анімацій (.glb):
             </p>
-            <p>1. Згенеруйте персонажа чи меч на <span className="text-slate-200">tripo3d.ai</span> (200 кредитів/міс) або <span className="text-slate-200">meshy.ai</span> (100 кредитів/міс) → експортуйте <span className="text-slate-200">.glb</span>.</p>
-            <p>2. Для анімацій удару, бігу й блоку завантажте персонажа у безкоштовний <span className="text-slate-200">mixamo.com</span> та збережіть як <span className="text-slate-200">.glb</span> (або конвертуйте у Blender).</p>
-            <p>3. Примітка: <span className="text-slate-200">Google Stitch AI</span> створює макети інтерфейсу (UI/UX), а не 3D-моделі — для інтерфейсу ви можете кинути скріншот зі Stitch прямо в чат.</p>
+            <p>1. Готові безкоштовні CC0-персонажі та зброя: <span className="text-slate-200">quaternius.com</span>, <span className="text-slate-200">kenney.nl</span> або <span className="text-slate-200">poly.pizza</span>.</p>
+            <p>2. Безкоштовні анімації бігу, удару й блоку: завантажте модель у <span className="text-slate-200">mixamo.com</span> та експортуйте у <span className="text-slate-200">.glb</span> через <span className="text-slate-200">Blender</span>.</p>
           </div>
         </div>
       </div>

@@ -1,6 +1,132 @@
-import crypto from 'node:crypto';
-
 export type HeroClass = 'warden' | 'arcanist' | 'ranger';
+
+export interface HeroClassConfig {
+  id: HeroClass;
+  label: string;
+  maxHp: number;
+  moveSpeed: number;
+  baseDamage: number;
+  attackCooldown: number;
+  attackReach: number;
+  combatMode: 'melee' | 'magic' | 'bow';
+  projectileSpeed: number;
+  projectileColor: number;
+}
+
+const HERO_CLASS_CONFIGS: Record<HeroClass, HeroClassConfig> = {
+  warden: {
+    id: 'warden',
+    label: 'Вартовий',
+    maxHp: 120,
+    moveSpeed: 8.6,
+    baseDamage: 28,
+    attackCooldown: 0.42,
+    attackReach: 3.8,
+    combatMode: 'melee',
+    projectileSpeed: 0,
+    projectileColor: 0xf59e0b,
+  },
+  arcanist: {
+    id: 'arcanist',
+    label: 'Арканіст',
+    maxHp: 95,
+    moveSpeed: 8.8,
+    baseDamage: 23,
+    attackCooldown: 0.44,
+    attackReach: 15.5,
+    combatMode: 'magic',
+    projectileSpeed: 21,
+    projectileColor: 0x38bdf8,
+  },
+  ranger: {
+    id: 'ranger',
+    label: 'Слідопит',
+    maxHp: 100,
+    moveSpeed: 10.0,
+    baseDamage: 21,
+    attackCooldown: 0.34,
+    attackReach: 17.5,
+    combatMode: 'bow',
+    projectileSpeed: 26,
+    projectileColor: 0x34d399,
+  },
+};
+
+export function getHeroClassConfig(heroClass: HeroClass): HeroClassConfig {
+  return HERO_CLASS_CONFIGS[heroClass] ?? HERO_CLASS_CONFIGS.warden;
+}
+
+export type BiomeId = 'citadel' | 'caverns' | 'forge';
+
+export interface BiomeConfig {
+  id: BiomeId;
+  name: string;
+  subtitle: string;
+  skyHex: number;
+  fogHex: number;
+  hemiSkyHex: number;
+  hemiGroundHex: number;
+  keyLightHex: number;
+  rimLightHex: number;
+  portalHex: number;
+  terrainTintHex: number;
+  courtyardTintHex: number;
+  hasBoss: boolean;
+  bossName?: string;
+}
+
+const BIOME_CONFIGS: Record<BiomeId, BiomeConfig> = {
+  citadel: {
+    id: 'citadel',
+    name: 'Сонячна Цитадель',
+    subtitle: 'Початкова арена · Вартові, Духи та Бастіони',
+    skyHex: 0x131b2b,
+    fogHex: 0x131b2b,
+    hemiSkyHex: 0x7ca2e0,
+    hemiGroundHex: 0x2a2118,
+    keyLightHex: 0xffdfba,
+    rimLightHex: 0x38bdf8,
+    portalHex: 0x38bdf8,
+    terrainTintHex: 0xffffff,
+    courtyardTintHex: 0xffffff,
+    hasBoss: false,
+  },
+  caverns: {
+    id: 'caverns',
+    name: 'Кришталеві Печери',
+    subtitle: 'Біолюмінесцентний розлом · Підсилені Ефірні Духи',
+    skyHex: 0x061826,
+    fogHex: 0x061826,
+    hemiSkyHex: 0x22d3ee,
+    hemiGroundHex: 0x0f293a,
+    keyLightHex: 0x99f6e4,
+    rimLightHex: 0x2dd4bf,
+    portalHex: 0x2dd4bf,
+    terrainTintHex: 0x5eead4,
+    courtyardTintHex: 0xa5f3fc,
+    hasBoss: false,
+  },
+  forge: {
+    id: 'forge',
+    name: 'Обсидіанова Кузня',
+    subtitle: 'Вулканічний хребет · Бос: Обсидіановий Титан',
+    skyHex: 0x1c0b0e,
+    fogHex: 0x1c0b0e,
+    hemiSkyHex: 0xfb923c,
+    hemiGroundHex: 0x29110d,
+    keyLightHex: 0xfdba74,
+    rimLightHex: 0xef4444,
+    portalHex: 0xf97316,
+    terrainTintHex: 0x7f1d1d,
+    courtyardTintHex: 0x9ca3af,
+    hasBoss: true,
+    bossName: 'Обсидіановий Титан',
+  },
+};
+
+export function getBiomeConfig(biome: BiomeId): BiomeConfig {
+  return BIOME_CONFIGS[biome] ?? BIOME_CONFIGS.citadel;
+}
 
 export function clampDt(rawDt: number): number {
   if (!Number.isFinite(rawDt) || rawDt < 0) return 0;
@@ -101,30 +227,6 @@ export function parseTelegramInitData(initData: string): {
     }
   }
   return { user, authDate, hash, params };
-}
-
-export function verifyTelegramInitData(initData: string, botToken: string): boolean {
-  if (!initData || !botToken) return false;
-  const params = new URLSearchParams(initData);
-  const hash = params.get('hash');
-  if (!hash) return false;
-
-  const entries: string[] = [];
-  params.forEach((value, key) => {
-    if (key !== 'hash') {
-      entries.push(`${key}=${value}`);
-    }
-  });
-  entries.sort();
-  const dataCheckString = entries.join('\n');
-
-  const secretKey = crypto.createHmac('sha256', 'WebAppData').update(botToken).digest();
-  const computedHash = crypto.createHmac('sha256', secretKey).update(dataCheckString).digest('hex');
-
-  const a = Buffer.from(computedHash, 'hex');
-  const b = Buffer.from(hash, 'hex');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
 }
 
 export function sanitizeTelegramBotUsername(raw?: string): string {
@@ -340,6 +442,13 @@ export function searchLoreCatalogFallback<
 
 export type HeroAnimState = 'idle' | 'run' | 'attack' | 'block';
 
+const ANIM_EXACT_PRIORITY: Record<HeroAnimState, string[]> = {
+  idle: ['Idle', 'Idle_Combat', 'Unarmed_Idle'],
+  run: ['Running_A', 'Running_B', 'Run', 'Walking_A'],
+  block: ['Blocking', 'Block'],
+  attack: ['1H_Melee_Attack_Chop', '1H_Melee_Attack_Slice_Diagonal', '2H_Melee_Attack_Chop'],
+};
+
 const ANIM_KEYWORDS: Record<HeroAnimState, string[]> = {
   attack: ['attack', 'slash', 'swing', 'strike', 'hit', 'cast', 'shoot', 'punch'],
   block: ['block', 'shield', 'guard', 'defend', 'parry'],
@@ -350,8 +459,28 @@ const ANIM_KEYWORDS: Record<HeroAnimState, string[]> = {
 export function pickAnimationClipName(
   clipNames: readonly string[],
   state: HeroAnimState,
+  combatMode?: 'melee' | 'magic' | 'bow',
 ): string | null {
   if (clipNames.length === 0) return null;
+
+  if (state === 'attack') {
+    const modePreferred =
+      combatMode === 'magic'
+        ? ['Spellcast_Shoot', 'Spellcasting', 'Spellcast_Raise']
+        : combatMode === 'bow'
+          ? ['2H_Ranged_Shoot', '1H_Ranged_Shoot', '2H_Ranged_Aiming']
+          : ANIM_EXACT_PRIORITY.attack;
+    for (const exact of modePreferred) {
+      const hit = clipNames.find((name) => name === exact);
+      if (hit) return hit;
+    }
+  } else {
+    for (const exact of ANIM_EXACT_PRIORITY[state]) {
+      const hit = clipNames.find((name) => name === exact);
+      if (hit) return hit;
+    }
+  }
+
   const keywords = ANIM_KEYWORDS[state];
   for (const kw of keywords) {
     const match = clipNames.find((name) => name.toLowerCase().includes(kw));
